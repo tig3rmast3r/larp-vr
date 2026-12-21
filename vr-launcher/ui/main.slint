@@ -143,7 +143,10 @@ export component MainWindow inherits Window {
     in-out property <int> reconstruction-framework: 0;
     private property <bool> aer-reconstruction: root.stereo-mode == 2 || root.stereo-mode == 5;
     private property <bool> aer-osr: root.aer-reconstruction && root.reconstruction-framework == 1;
-    in-out property <int> dlss-fg-mult: 0; // 0=2x (fps_lock=1), 1=3x (fps_lock=2)
+    in-out property <int> framegen-backend-idx: 1; // OFA, DLSS
+    in-out property <int> framegen-multiplier-idx: 0; // 2x, 3x, 4x
+    in-out property <int> ofa-resolution-idx: 1;
+    in-out property <int> dlss-fg-mult: 0; // Kestrel Hybrid
     in-out property <int> vfov: 80;
     in-out property <int> sharpness-pct: 40;
     in-out property <int> skeletal-ik: 1;
@@ -485,6 +488,40 @@ export component MainWindow inherits Window {
                             }
                         }
 
+                        if root.stereo-mode == 5 : SettingRow {
+                            title: "Frame Generation";
+                            subtitle: "Generates intermediate frames after stereo reconstruction.";
+                            ComboBox {
+                                width: 310px;
+                                model: ["OFA", "DLSS FrameGen"];
+                                current-index <=> root.framegen-backend-idx;
+                            }
+                        }
+
+                        if root.stereo-mode == 5 : SettingRow {
+                            title: "Multiplier";
+                            subtitle: root.framegen-backend-idx == 1
+                                ? "DLSS supports 2x. The 3x option requires an RTX 50 series GPU."
+                                : "2x, 3x and 4x add one, two or three frames per rendered frame.";
+                            ComboBox {
+                                width: 310px;
+                                model: root.framegen-backend-idx == 1
+                                    ? ["2x", "3x (RTX 50)"]
+                                    : ["2x", "3x", "4x"];
+                                current-index <=> root.framegen-multiplier-idx;
+                            }
+                        }
+
+                        if root.stereo-mode == 5 && root.framegen-backend-idx == 0 : SettingRow {
+                            title: "OFA Resolution";
+                            subtitle: "Optical flow uses the Medium preset.";
+                            ComboBox {
+                                width: 310px;
+                                model: ["25%", "50%"];
+                                current-index <=> root.ofa-resolution-idx;
+                            }
+                        }
+
                         SettingRow {
                             title: "VR Display Mode";
                             subtitle: "VR (Head Tracked) is default, or choose a room-fixed 3D Screen (Small / Medium / Large / IMAX).";
@@ -501,7 +538,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if root.stereo-mode == 5 || root.stereo-mode == 7 : SettingRow {
+                        if root.stereo-mode == 7 : SettingRow {
                             title: "DLSS Framegen";
                             subtitle: "Selects 2x (1/2 headset refresh) or 3x (1/3 headset refresh, RTX 50) DLSS Frame Generation.";
                             ComboBox {

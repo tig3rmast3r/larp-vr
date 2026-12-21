@@ -20,11 +20,25 @@ Lucia tracking has been tested with simulated alternate skeletons. In-game confi
 
 ## AER reconstruction
 
+This package builds the standard runtime. The optional nonlinear executable from the upstream release is separate. Its restart option requires that executable, AFW and the DLSS backend. A nonlinear setting saved by a different installation will not select it in a standard-only package.
+
 In the launcher's VR page, select **AER + Reconstruction** (mode 2) or **AER + Reconstruction + FrameGen** (mode 5). Immediately below, choose **AFW** or **OSR** under **Reconstruction Framework**. Older profiles use AFW until a different choice is saved. You can also switch in **F10 → VR → Reconstruction Framework** during play. Confirm the choice and close the menu. The display worker finishes the current submission and starts fresh reconstruction and interpolation histories. Allow a few real frames for warm-up. Your generator, multiplier and quality stay selected. The choice is saved for the next launch.
 
 OSR comes with this build. Keep `ofxr_osr.dll` and `RealVR.ini` beside `larp.exe`. No separate OFXR installation, OpenXR layer or PureDark provider is needed for OSR. The [OSR source and offline build instructions](vr-package/osr/src/README.md) are included. It receives the same HUD-free color, raw motion and depth as the AFW input. After two continuous alternating frames, check `vr.log` for `history=0x7` and `osr=true`. Gaps restart the history. During warm-up the worker displays real eyes.
 
-Mode 5 runs the per-eye DLSS generator after reconstruction. Optical flow supplies temporal motion. The OSR output contains color only, so the generator uses the last real depth of each eye. Depth for the reconstructed eye can lag by one real frame. Check for `post-OSR DLSS FG` in the VR log. The headset HUD is composited afterwards.
+Mode 5 interpolates the reconstructed stereo pair before the separate HUD is applied. Select **Frame Generation** in the launcher or F10 VR page. The multiplier controls how many headset intervals the game targets per real pair. At 90 Hz, 2× targets 45 fps, 3× targets 30 fps and 4× targets 22.5 fps. Actual delivery depends on GPU headroom.
+
+| Generator | Multiplier | Settings |
+| --- | --- | --- |
+| OFA | 2×, 3×, 4× | NVIDIA Optical Flow, fixed Medium preset. Choose 25% or 50% input resolution. |
+| DLSS FrameGen | 2×, 3× | 3× requires RTX 50 support. Existing DLSS profiles keep their multiplier. |
+
+The [OFA provider](vr-package/framegen/src/README.md) ships as `ofxr_ofa.dll` with RGBA8 stereo inputs and the NVIDIA Optical Flow driver. No separate OFXR app or layer is needed. The real pair remains visible during startup. A missing dependency or unsupported format leaves reconstruction active. A missed stereo deadline skips both synthetic eyes together.
+
+During stereo gameplay, OFA paces real frames at the headset refresh divided by the multiplier. Flat scenes bypass stereo OFA and keep their own presentation cadence. A late XR worker cannot reduce the divisor. A small scheduling delay can be recovered by up to 0.2 ms per frame. Longer stalls restart the clock. If the provider becomes unavailable the optical cap is released.
+
+In `vr.log`, look for `OFA Medium` with `rc=1` and `intermediates=1`, `2` or `3`. Switching generator or quality starts new history. Mode 2 keeps only reconstruction. Kestrel Hybrid keeps its existing DLSS options.
+
 ## Per-eye ray tracing history
 
 **Graphics & Advanced → FIX RT GI and Reflection flickering** is on by default for Synced Stereo and both AER modes, with AFW or OSR. It keeps separate GI and reflection histories for the two eyes. In Synced Stereo the right eye traces its own screen probes while the two passes can still share world-space caches.
@@ -52,22 +66,22 @@ If the runtime is outside the usual install paths, place a compatible x64 `openx
 
 ## PureDark AFW for LARP VR v0.9.8
 
-**AER + Reconstruction + FrameGen** with **AFW** is the default for new profiles. Existing profiles keep their selection. Change it in **F10 → VR → Stereo Projection**. Use DLSS Super Resolution or DLAA with a DLSS Frame Generation capable NVIDIA GPU. To upgrade, extract the standalone ZIP into a fresh folder. Your saved settings remain in `%LOCALAPPDATA%\larp`.
+**AER + Reconstruction + FrameGen** with **AFW** is the default for new profiles. Existing profiles keep their selection. Change it in **F10 → VR → Stereo Projection**. DLSS FrameGen requires DLSS Super Resolution or DLAA and a compatible NVIDIA GPU. To upgrade, extract the standalone ZIP into a fresh folder. Your saved settings remain in `%LOCALAPPDATA%\larp`.
 
 1. Enable DLSS Super Resolution or DLAA. Use Auto or 1/2 refresh for 2x frame generation.
 2. For AFW alone, select **AER + Reconstruction** with **AFW** in **F10 → VR → Stereo Projection**. AFW starts automatically. This original mode keeps DLSS frame generation off. Switching away restores the previous choice.
 3. Close the menu, enter head-tracked gameplay and check `%LOCALAPPDATA%\larp\vr.log`. The activation message and periodic `pd_afw=true` indicate that the DLL supplied the other eye. `afw=true` alone also includes native AFW. Menus and startup frames can report false.
 4. Existing AER settings (stereo_mode = 2) default to AFW if the framework key is absent. The ofxr_mode setting stores the preference for other stereo modes. If an old file contains 5 or 6, the other modes start with Auto. For the v0.9.5 defaults, select **Synced Stereo (Non-AER)** and **Auto (DLSS-FG)**.
 
-### Experimental 2x frame generation with AFW
+### DLSS frame generation with AFW
 
 Choose **AER + Reconstruction + FrameGen** with **AFW** under **F10 → VR → Stereo Projection**. This is mode 5 (`LARP_VR_STEREO=afw_fg`). The original **AER + Reconstruction** with **AFW** stays at mode 2. Both hide Frame Gen / OFXR. Leave the Picture frame-generation setting alone.
 
-This mode requires the supported PureDark DLL, NVIDIA DLSS Frame Generation support and `dlss\nvngx_dlssg.dll`. Use DLSS Super Resolution or DLAA. After PureDark reconstructs a stereo pair, separate DLSS FG contexts interpolate each eye using its own depth, camera and optical flow. The game’s raw vectors go to AFW only in this step because they point to the opposite eye. The UI is applied after interpolation.
+The DLSS option requires the supported PureDark DLL, NVIDIA DLSS Frame Generation support and `dlss\nvngx_dlssg.dll`. Use DLSS Super Resolution or DLAA. After PureDark reconstructs a stereo pair, separate DLSS FG contexts interpolate each eye using its own depth, camera and optical flow. The game’s raw vectors go to AFW only in this step because they point to the opposite eye. The UI is applied after interpolation.
 
-Leave **VR Advanced → FPS Lock** on **Auto** (the saved Off setting). While interpolation runs, Auto paces the game at half headset refresh to leave room for one intermediate pair per real frame. At 90 Hz this targets 45 game frames and 90 stereo submissions per second. An explicit 1/3 divider remains in force and can cause repeats. Actual performance depends on GPU headroom. The extra work can increase latency, memory use and motion artifacts.
+Choose 2× or 3× in **Multiplier**. The second choice needs an RTX 50 GPU. Extra interpolation can increase latency and memory use.
 
-In head-tracked gameplay, check `%LOCALAPPDATA%\larp\vr.log` for **post-AFW DLSS FG 2x active** and an increasing `midpoints=` count. The older `fg=0` value tracks the pre-AFW generator, which stays off. Menus, missing guides, resets and discontinuities can skip interpolation. If initialization or evaluation fails, the renderer continues with AFW. Select mode 2 to disable interpolation at any time.
+In head-tracked gameplay, check `%LOCALAPPDATA%\larp\vr.log` for **post-AFW DLSS FG** and an increasing `midpoints=` count. The older `fg=0` value tracks the pre-AFW generator, which stays off. Menus, missing guides, resets and discontinuities can skip interpolation. If initialization or evaluation fails, the renderer continues with AFW. Select mode 2 to disable interpolation at any time.
 
 For developers, run the ignored `combined_gpu_readback` test on a compatible GPU with the supported plugin beside the test executable and `LARP_DLSS_PATH` pointing to the DLSS directory. Set `LARP_TEST_FULL_SIZE=1` for 3072 × 2848 or `LARP_TEST_STILL=1` for a static edge. Run the test alone with a temporary LOCALAPPDATA so diagnostic logs stay separate.
 
@@ -75,7 +89,7 @@ For developers, run the ignored `combined_gpu_readback` test on a compatible GPU
 
 Both AFW modes skip the extra single-depth translation after stereo reconstruction. OpenXR still handles rotational timewarp. The DLSS Super Resolution pass compensates for changes in jitter when sampling earlier movement and rejects unrelated depth at silhouettes. This does not remove trails already present in game effects, reflections or transparent surfaces.
 
-At 72 Hz the automatic divider targets 36 game FPS while post-AFW DLSS FG is active. The limiter filters intermittent longer OpenXR intervals. In F9, the first number is game FPS. The FG number (in parentheses on the larger panel) measures distinct real and intermediate stereo pairs successfully submitted to OpenXR over roughly 0.75 seconds. Repeats are excluded. It can be less than twice the game rate. The number only appears after intermediate frames have been submitted. It cannot measure what the headset compositor ultimately displays. The same rate appears as `post_fps` in the log.
+At 72 Hz the 2× setting targets 36 game FPS while post-AFW DLSS FG is active. The limiter filters intermittent longer OpenXR intervals. In F9, the first number is game FPS. The FG number (in parentheses on the larger panel) measures distinct real and intermediate stereo pairs successfully submitted to OpenXR over roughly 0.75 seconds. Repeats are excluded. It can be less than twice the game rate. The number only appears after intermediate frames have been submitted. It cannot measure what the headset compositor ultimately displays. The same rate appears as `post_fps` in the log.
 
 In head-tracked **Synced Stereo**, F9 reports stereo pairs per second. For example, 72 eye renders per second appear as 36 FPS and 27.8 ms per pair. The frame generation readout uses the same units. The FPS lock still controls individual game presents. AFW already delivers a stereo pair per game frame, so its rates are unchanged.
 
@@ -135,7 +149,7 @@ Open **F10 → VR** for 6DoF Motion Controls and Wrist Pitch. The other options 
 |---|---|
 | Adaptive LOD | Choose **Grass and clutter** to reduce grass distance and cull more small objects after two consecutive seconds below 96% of the native target. At 72 Hz with Auto and AFW + DLSS FG the target is 36 real FPS. Recovery takes five stable seconds per step. |
 | Adaptive LOD → Grass, clutter + distance | Allows two more steps after the six grass and clutter levels. Each takes four more low-rate seconds. Object distance can drop to 80% and then 60% of the selected scale, which can cause pop-in. Individual manual field overrides take precedence. Switching off restores baseline values. Adaptive LOD pauses outside tracked gameplay and is disabled in Synced Stereo. |
-| Pacing diagnostics | Every five seconds, check the timing line in `%LOCALAPPDATA%\larp\vr.log`. It records real eye copies per second (two per pair in Synced Stereo), estimated missing intervals in OpenXR predicted times, CPU worker times in microseconds including waits after frame acquisition, over-budget counts and detail tier. These are estimates of app timing. Physical scanout and GPU execution time are separate measurements. |
+| Pacing diagnostics | Every five seconds, check the timing line in `%LOCALAPPDATA%\larp\vr.log`. It records real eye copies per second (two per pair in Synced Stereo), estimated missing intervals in OpenXR predicted times, CPU worker times in microseconds including waits after frame acquisition, over-budget counts and detail tier. Every 90 submissions the log also samples cumulative per-eye RT history counters and OFA CPU submission times including waits. A busy RT counter may read None. Compare counter differences over successive samples. Physical scanout and GPU execution time require separate measurements. |
 | HUD follow | **Head** keeps the existing HUD. **Lazy** holds the interface during small turns and follows larger ones. **Room** anchors it to the recentered direction and can move it outside your view. Use F8 to recenter. Only the separately captured gameplay UI moves. Baked-in prompts and the F9 overlay can stay put. |
 | Disable AFW up close | PureDark AFW with or without DLSS FG. Off by default. Try 0.75 m to keep the previous real view of each eye for hands and nearby objects. The distance applies to everything within that view depth. Faster movements may show alternating-eye judder. Kestrel and native AFW fallback are unaffected. |
 | Hybrid edge fill | Experimental. On the native AFW fallback, compare old-eye depth to nearby current background samples at stereo edges. May produce seams. PureDark reconstruction bypasses this pass. |

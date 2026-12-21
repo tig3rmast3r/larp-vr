@@ -126,6 +126,7 @@ impl Governor {
             return;
         }
         let div = match super::fps_lock_mode() {
+            3 => 4,
             2 => 3,
             1 => 2,
             _ if super::afw_fg_selected() => 2,

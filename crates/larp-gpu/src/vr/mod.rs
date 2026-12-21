@@ -26,6 +26,7 @@ mod center;
 pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
 mod pd;
 mod ofxr_osr;
+pub mod framegen;
 pub(crate) mod osr_fg;
 mod ahead;
 pub mod pose_export;
@@ -509,7 +510,33 @@ pub fn dpad_mod_active(right_thumbrest: bool, a_touch: bool, b_touch: bool) -> b
 }
 
 pub fn fps_lock_mode() -> u32 {
-    VR_FPS_LOCK.load(Ordering::Relaxed)
+    if pd_fg_selected() { framegen::multiplier() - 1 }
+    else { VR_FPS_LOCK.load(Ordering::Relaxed) }
+}
+
+// Single-image cutscenes bypass stereo OFA. Keep the saved multiplier for
+// gameplay and use a supported native lock only when flat FG is enabled.
+fn flat_ofa_lock(saved: u32, native_fg: bool) -> u32 {
+    if !native_fg { 0 } else if saved == 3 { 1 } else { saved }
+}
+
+pub(crate) fn presentation_lock_mode() -> u32 {
+    let saved = fps_lock_mode();
+    if pd_fg_selected() && framegen::backend() != 0 && screen_view() {
+        flat_ofa_lock(saved, ofxr_allow_dlssfg())
+    } else {
+        saved
+    }
+}
+
+#[test]
+fn flat_frames_do_not_use_a_four_refresh_stereo_lock() {
+    for lock in [1, 2, 3] {
+        assert_eq!(flat_ofa_lock(lock, false), 0);
+    }
+    assert_eq!(flat_ofa_lock(1, true), 1);
+    assert_eq!(flat_ofa_lock(2, true), 2);
+    assert_eq!(flat_ofa_lock(3, true), 1);
 }
 
 pub fn set_fps_lock_mode(m: u32) {
@@ -686,6 +713,11 @@ pub(crate) fn fps_lock_headset_frames() -> Option<u64> {
     if period <= 0.0 || interval <= 0.0 {
         return None;
     }
+    // Optical FG uses a monotonic lower bound. A slow worker does not
+    // change the requested multiplier or the physical refresh period.
+    if pd_fg_selected() && framegen::backend() != 0 && !screen_view() {
+        return Some(framegen::multiplier() as u64);
+    }
     Some(((div * period / interval).round() as u64).max(1))
 }
 
@@ -705,15 +737,18 @@ pub(crate) fn headset_frame_seq() -> u64 {
     *WAIT_SEQ.0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// One real game frame's period under the FPS lock (`display_period * 2` or `* 3`), if on.
+/// One real game frame spans two, three or four refresh intervals.
 pub(crate) fn fps_lock_period() -> Option<std::time::Duration> {
-    if !active() {
+    // On permanent loss of the selected optical provider, let the two real
+    // eyes run normally. Do not persist a transient runtime failure to the INI.
+    if !active() || framegen::unavailable() {
         return None;
     }
-    let div = match fps_lock_mode() {
-        // Explicit Off / 1/2 (default) / 1/3 across every mode (including AER + PureDark AFW + DLSS FG).
+    let div = match presentation_lock_mode() {
+        // Only OFA exposes a fourth interval.
         1 => 2,
         2 => 3,
+        3 => 4,
         _ => return None,
     };
     display_period().map(|p| p * div)
@@ -723,6 +758,7 @@ fn lock_label() -> &'static str {
     match fps_lock_mode() {
         1 => "1/2",
         2 => "1/3",
+        3 => "1/4",
         _ => "off",
     }
 }
@@ -1045,6 +1081,9 @@ pub fn save_settings() {
         "# LarpCity PCVR (larp-vr) saved menu settings\n\
          stereo_mode = {}\n\
          reconstruction_framework = {}\n\
+         framegen_backend = {}\n\
+         framegen_multiplier = {}\n\
+         ofa_resolution = {}\n\
          ofxr_mode = {}\n\
          swap_aer_eyes = {}\n\
          hfov = {}\n\
@@ -1097,6 +1136,9 @@ pub fn save_settings() {
          menu_screen_deg = {}\n",
         stereo_mode(),
         reconstruction_framework(),
+        framegen::backend(),
+        framegen::multiplier(),
+        framegen::ofa_resolution(),
         OFXR_MODE.load(Ordering::Relaxed),
         u8::from(aer_swap_eyes()),
         hfov_clamp_deg(),
@@ -1157,6 +1199,9 @@ fn load_saved_settings() {
         return;
     };
     let mut loaded = 0u32;
+    let mut backend = framegen::backend();
+    let mut resolution = framegen::ofa_resolution();
+    let mut multiplier = None;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -1170,6 +1215,9 @@ fn load_saved_settings() {
         let b = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
         match key {
             "stereo_mode" => if let Ok(n) = val.parse::<u32>() { set_stereo_mode(n); loaded += 1; },
+            "framegen_backend" => if let Ok(n) = val.parse() { backend = n; loaded += 1; },
+            "framegen_multiplier" => if let Ok(n) = val.parse() { multiplier = Some(n); loaded += 1; },
+            "ofa_resolution" => if let Ok(n) = val.parse() { resolution = n; loaded += 1; },
             "reconstruction_framework" => {
                 set_reconstruction_framework(val.parse::<u32>().unwrap_or_default());
                 loaded += 1;
@@ -1259,6 +1307,11 @@ fn load_saved_settings() {
             _ => {}
         }
     }
+    // Parse in either order. Legacy profiles still derive DLSS 2x/3x from fps_lock.
+    let (backend, resolution) = framegen::profile(backend, resolution);
+    framegen::set_ofa_resolution(resolution);
+    framegen::set_backend(backend);
+    if let Some(n) = multiplier { framegen::set_multiplier(n); }
     if loaded > 0 {
         vr_log(&format!("vr: loaded {loaded} saved VR menu settings from {}", path.display()));
     }
@@ -2969,7 +3022,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     // Advisory check adapted from VODKA v0.9.0-rc.2 (#4897, #3906): RTSS overlay hooks
     // can crash when paired with DLSS Frame Generation (`sl.dlss_g`).
     #[cfg(windows)]
-    if pd_fg_selected() {
+    if pd_fg_selected() && framegen::backend() == 0 {
         let rtss_loaded = unsafe {
             windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("RTSSHooks64.dll")).is_ok()
         };
@@ -3061,7 +3114,6 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
 
     HEAD_LIVE.store(true, Ordering::Release);
     let mut fence_val = 0u64;
-    let mut display_signal_failed = false;
     let mut center = center::Center::default();
     let mut overlay_ref_quat: Option<XrQuaternionf> = None;
     let mut ref_pos: Option<[f32; 3]> = None;
@@ -3080,6 +3132,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut osr = osr_selected();
     let mut osr_controller = ofxr_osr::Controller::default();
     let mut post = crate::dlssfg::afw::Interpolator::default();
+    let mut optical: Option<framegen::Controller> = None;
+    let mut display_signal_failed = false;
     let mut hybrid_state = None;
     let mut hybrid_fov=HybridFov::default();
     let mut recovery_counts=[0u32;2];
@@ -3089,7 +3143,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut ahead_enabled = parse_bool_env("LARP_VR_AFW_AHEAD", true);
     // Dropped (and joined) before the session and its loader.
     let mut waiter = ahead_enabled.then(openxr::FrameWaiter::new).flatten();
-    let prep_commands = ahead_enabled.then(|| ahead::command_pair(&device).ok()).flatten();
+    // OFA also needs an AFW-only command list, even when
+    // ahead-of-time DLSS evaluation is disabled. Neither list is shared live.
+    let prep_commands = ahead::command_pair(&device).ok();
+    let fg_restore = prep_commands.as_ref().and_then(|_| ahead::command_pair(&device).ok());
     let mut ahead_counts = [0u32; 4];
     let mut chained = 0u32;
     let mut discarded = 0u32;
@@ -3156,7 +3213,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         // Sample only once, before xrWaitFrame. A new menu request during
         // this tick will wait for the next one, including any AFW prepass.
         let requested_osr = osr_selected();
-        let can_prepare = !osr && !requested_osr
+        let fg_request = framegen::Settings::selected();
+        let can_prepare = !osr && !requested_osr && fg_request.is_none() && optical.is_none()
             && ahead_enabled && prep_commands.is_some() && last_projection == AFW_FG_STEREO
             && pd_fg_selected() && midpoint_time.is_none() && continuity.pinned()
             && crate::dlssfg::afw::running() && !crate::overlay::menu_shown()
@@ -3727,7 +3785,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             if completed == u64::MAX || completed < fence_val {
                 // Never recycle a source or rewrite the OSR descriptor table
                 // while the preceding display submission is still in flight.
-                vr_log(&format!("vr: OSR display fence {completed}/{fence_val}, stopping VR worker"));
+                vr_log(&format!("vr: reconstruction display fence {completed}/{fence_val}, stopping VR worker"));
                 break;
             }
             gpu_inputs.clear();
@@ -3749,6 +3807,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             pd::invalidate();
             osr_controller.detach();
             stereo.invalidate_cache();
+            if let Some(fg) = &mut optical {
+                fg.report_timing(FRAMES_SUBMITTED.load(Ordering::Relaxed));
+                fg.interrupt();
+            }
             misses = [0; 5];
             recovery_counts = [0; 2];
             deferred = 0;
@@ -3761,6 +3823,17 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         if use_osr { osr_controller.initialize(); }
         let hybrid=matches!(projection,HYBRID|HYBRID_FG);
         let post_selected=matches!(projection,AFW_FG_STEREO|HYBRID_FG);
+        let selected = fg_request.filter(|_| projection == AFW_FG_STEREO);
+        if optical.as_ref().map(framegen::Controller::settings) != selected {
+            // Mode changes cross a retired fence. Drain old output references
+            // before initializing a different provider or multiplier.
+            post = Default::default();
+            drop(optical.take());
+            optical = selected.map(framegen::Controller::new);
+            midpoint_time = None;
+            continuity = cadence::Continuity::default();
+            meter.publish(elapsed_ms(), None);
+        }
         // If a PD guide is lost, do not expose the raw mismatched AER pair.
         // Use the same single-frame depth fallback as Hybrid for this tick.
         let guarded_stereo=hybrid || (matches!(projection,2|AFW_FG_STEREO) && afw_enabled());
@@ -4517,7 +4590,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let mut pd_active = false;
             let mut osr_active = false;
             let mut midpoint = false;
-            // Position of a generated pair between the two real pairs (1/2 at 2x; 1/3, 2/3 at 3x).
+            // Position of the generated pair, including all three 4x fractions.
             let mut midpoint_t = 0.5f32;
             let mut d3d_prior_active = false;
             let rec = (|| -> Result<bool, String> {
@@ -4528,6 +4601,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 let mut c = constants;
                 let mut left = &color;
                 let mut right = color_r.as_ref();
+                let mut restore_afw = None;
                 let mut d3d_old_depth: Option<&ID3D12Resource> = None;
                 if use_aer {
                     if d3d_prev_color.take().is_some() {
@@ -4604,13 +4678,60 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     } else if let Some(pair) = &early {
                         ahead_counts[2] += 1;
                         Some(pair.other.clone())
+                    } else if optical.is_some()
+                        && let (Some((alloc, pre)), Some((undo_alloc, undo))) = (&prep_commands, &fg_restore) {
+                        // AFW normally records on the final warp list. Our FG DLL
+                        // submits its own work, so enqueue both clean eyes first.
+                        unsafe {
+                            alloc.Reset().map_err(|e|format!("AFW allocator reset: {e}"))?;
+                            pre.Reset(alloc,None).map_err(|e|format!("AFW list reset: {e}"))?;
+                        }
+                        let other = pd::record(&device, &vr_queue, pre, current, fresh, &c,
+                            if asw_stale == 0 { left } else { r }, old);
+                        unsafe {
+                            // pd_prepare leaves the filled texture in ALL_SHADER_RESOURCE.
+                            // The DLL captures both inputs as NON_PIXEL_SHADER_RESOURCE.
+                            // Prepare the inverse barrier before submitting anything, so
+                            // a later failure in the final HUD/blit pass cannot strand it.
+                            if let Some(texture) = &other {
+                                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE as ALL;
+                                pre.ResourceBarrier(&[transition(texture,ALL,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                                undo_alloc.Reset().map_err(|e|format!("AFW restore allocator: {e}"))?;
+                                undo.Reset(undo_alloc,None).map_err(|e|format!("AFW restore list: {e}"))?;
+                                undo.ResourceBarrier(&[transition(texture,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,ALL)]);
+                                undo.Close().map_err(|e|format!("AFW restore close: {e}"))?;
+                                restore_afw = Some(undo.cast().map_err(|e|format!("AFW restore cast: {e}"))?);
+                            }
+                            pre.Close().map_err(|e|format!("AFW list close: {e}"))?;
+                            let cmd=pre.cast().map_err(|e|format!("AFW list cast: {e}"))?;
+                            if copy_val > copy_done {
+                                vr_queue.Wait(&mailbox.copy_fence,copy_val).map_err(|e|format!("AFW input wait: {e}"))?;
+                            }
+                            vr_queue.ExecuteCommandLists(&[Some(cmd)]);
+                        }
+                        other
                     } else {
                         pd::record(&device, &vr_queue, &list, current, fresh, &c, if asw_stale == 0 { left } else { r }, old)
                     };
                     if let Some(other) = &reconstructed {
                         if asw_stale == 0 { left = other; } else { right = Some(other); }
                         if post_selected {
-                            generated = if use_osr {
+                            generated = if let Some(fg) = &mut optical {
+                                if use_osr || restore_afw.is_some() {
+                                    let result = fg.interpolate(&device, &vr_queue, fresh, 1-asw_stale,
+                                        c.afw_baseline, [left, right.unwrap()]);
+                                    if let Some(cmd) = restore_afw {
+                                        unsafe { vr_queue.ExecuteCommandLists(&[Some(cmd)]); }
+                                    }
+                                    result.map(|(pair,t)| {
+                                            midpoint_t = t;
+                                            pair
+                                        })
+                                } else {
+                                    fg.disable("AFW command list unavailable");
+                                    None
+                                }
+                            } else if use_osr {
                                 osr_fg::interpolate(&mut post, &list, fresh, old, &c, [left, right.unwrap()])
                             } else if let Some(pair) = early {
                                 ahead_counts[3] += u32::from(pair.generated.is_some());
@@ -4622,7 +4743,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                                 left = &pair[0];
                                 right = Some(&pair[1]);
                                 midpoint = true;
-                                midpoint_t = post.fraction();
+                                if optical.is_none() { midpoint_t = post.fraction(); }
                             }
                         }
                         // Keep F_AFW to bypass the one-depth translation pass.
@@ -4637,6 +4758,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     }
                 }
                 if post_selected && !pd_active && !osr_active && !hybrid_active {
+                    if let Some(fg) = &mut optical { fg.interrupt(); }
                     if !hybrid && use_aer && recovery == HybridPath::Shared {
                         post.guide_gap();
                     } else {
@@ -4644,10 +4766,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     }
                 }
                 if (hybrid_active || pd_active) && camera_prediction()!=0 && head_on && !overlay_open {
-                    // A displayed midpoint is half a game frame older than the
-                    // fresh endpoint. Both eyes must use exactly the same horizon.
+                    // Track the actual age of the generated pair at 2x, 3x and 4x.
                     let age=now_ms.saturating_sub(pose_ms_l.max(pose_ms_r))
-                        + if midpoint {dt_game_ms/2} else {0}
+                        + if midpoint && optical.is_some() {
+                            (dt_game_ms as f32 * (1.0-midpoint_t)).round() as u64
+                        } else if midpoint {dt_game_ms/2} else {0}
                         + (frame.predicted_display_period.max(0) as u64 / 2_000_000);
                     if let Some((pos,angles))=prediction::offset(age) {
                         prediction_active=true;
@@ -4702,10 +4825,15 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 Err(e) => {
                     // The DLL may already have submitted its own list. Retire
                     // its guide leases even when recording the final blit fails.
-                    if use_osr && osr_controller.has_inputs() {
+                    if (use_osr && osr_controller.has_inputs()) || optical.is_some() {
+                        if let Some(fg) = &mut optical {
+                            fg.interrupt();
+                            gpu_inputs.extend(depth_snap.iter().cloned());
+                            gpu_inputs.extend(afw_old.iter().cloned());
+                        }
                         if let Err(e) = unsafe { vr_queue.Signal(&fence, fence_val + 1) } {
                             display_signal_failed = true;
-                            vr_log(&format!("vr: OSR recovery fence failed: {e}"));
+                            vr_log(&format!("vr: reconstruction recovery fence failed: {e}"));
                             break;
                         }
                         fence_val += 1;
@@ -4777,6 +4905,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 }
                 let n = FRAMES_SUBMITTED.fetch_add(1, Ordering::Relaxed) + 1;
                 if work.is_some() && n.is_multiple_of(90) {
+                    if let Some(fg) = &mut optical { fg.report_timing(n); }
                     if crate::xr::enabled() {
                         use crate::xr::{gi, reflections::{self, Kind}};
                         // Independent snapshots. Never hold a game lock across another
@@ -4916,12 +5045,13 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             if (display_signal_failed || fence.GetCompletedValue() < fence_val)
                 && device.GetDeviceRemovedReason().is_ok() {
                 vr_log("vr: display queue failed to retire, retaining live GPU resources until process exit");
-                std::mem::forget((post, osr_controller, gpu_inputs, hybrid_state, prep_commands,
-                    stereo, list, allocator, fence, vr_queue, mailbox, xr));
+                std::mem::forget((optical, post, osr_controller, gpu_inputs, hybrid_state, prep_commands,
+                    fg_restore, stereo, list, allocator, fence, vr_queue, mailbox, xr));
                 return;
             }
         }
     }
+    unsafe { let _ = windows::Win32::Foundation::CloseHandle(fence_event); }
 }
 
 #[cfg(test)]

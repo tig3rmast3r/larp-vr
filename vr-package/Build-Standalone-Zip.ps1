@@ -7,6 +7,10 @@ $repo = Split-Path -Parent $PSScriptRoot
 $stage = Join-Path $repo "$OutDir\larp-vr-$Version-standalone"
 $zipPath = Join-Path $repo "$OutDir\larp-vr-$Version-standalone-win64.zip"
 
+# Check the optical flow provider before replacing a previous stage.
+$fg = Join-Path $PSScriptRoot "framegen\ofxr_ofa.dll"
+if (-not (Test-Path -LiteralPath $fg -PathType Leaf)) { throw "Missing ofxr_ofa.dll" }
+
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
@@ -17,6 +21,7 @@ Copy-Item (Join-Path $repo "target\release\larp.exe") $stage -Force
 foreach ($file in @("ofxr_osr.dll", "RealVR.ini")) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "osr\$file") -Destination $stage
 }
+Copy-Item -LiteralPath $fg -Destination $stage
 # A locally staged x64 loader supports runtimes outside the usual install paths.
 $loader = Join-Path $repo "target\release\openxr_loader.dll"
 if (Test-Path -LiteralPath $loader -PathType Leaf) {

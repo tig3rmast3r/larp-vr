@@ -6,6 +6,63 @@ use anyhow::{Context, Result};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 
+// Keep the runtime IDs independent of the order in the launcher's dropdowns.
+pub const FG_BACKENDS: [i32; 2] = [1, 0]; // OFA, DLSS
+pub const OFA_RESOLUTIONS: [i32; 2] = [25, 50];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameGeneration {
+    pub backend: i32,
+    pub multiplier: i32,
+    pub ofa_resolution: i32,
+}
+
+impl Default for FrameGeneration {
+    fn default() -> Self {
+        Self { backend: 0, multiplier: 2, ofa_resolution: 50 }
+    }
+}
+
+impl FrameGeneration {
+    fn from_ini(vr: &HashMap<String, String>, previous: Self) -> Self {
+        let value = |key: &str| vr.get(key).and_then(|v| v.parse::<i32>().ok());
+        // Older profiles can refer to the retired backend (ID 2) or unsupported flow sizes.
+        let (backend, ofa_resolution) = match value("framegen_backend").unwrap_or(previous.backend) {
+            2 => (1, 50),
+            backend @ (0 | 1) => {
+                let size = value("ofa_resolution").unwrap_or(previous.ofa_resolution);
+                (backend, if size == 25 { 25 } else { 50 })
+            }
+            _ => (0, 50),
+        };
+        let multiplier = value("framegen_multiplier")
+            .or_else(|| value("fps_lock").map(|lock| if lock == 2 { 3 } else { 2 }))
+            .unwrap_or(previous.multiplier);
+        Self {
+            backend,
+            multiplier: Self::valid_multiplier(backend, multiplier),
+            ofa_resolution,
+        }
+    }
+
+    fn valid_multiplier(backend: i32, multiplier: i32) -> i32 {
+        match multiplier {
+            4 if backend != 0 => 4,
+            3 | 4 => 3,
+            _ => 2,
+        }
+    }
+
+    pub fn from_indices(backend: i32, multiplier: i32, resolution: i32) -> Self {
+        let backend = FG_BACKENDS.get(backend as usize).copied().unwrap_or(0);
+        Self {
+            backend,
+            multiplier: Self::valid_multiplier(backend, multiplier.saturating_add(2)),
+            ofa_resolution: OFA_RESOLUTIONS.get(resolution as usize).copied().unwrap_or(50),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LauncherConfig {
     // Paths
@@ -17,7 +74,8 @@ pub struct LauncherConfig {
     pub display_mode: i32,      // 0=VR (Head Tracked), 1..=4=3D Screen (Small/Med/Large/IMAX)
     pub stereo_mode: i32,       // 0..=7
     pub reconstruction_framework: i32, // 0=AFW, 1=OSR
-    pub fps_lock: i32,          // 0=Off, 1=1/2, 2=1/3
+    pub framegen: FrameGeneration,
+    pub fps_lock: i32,          // 0=Off, 1=1/2, 2=1/3, 3=1/4 (OFA)
     pub vfov: i32,              // 70..=110
     pub sharpness_pct: i32,     // 0..=100 (saved as 0.00..=1.00)
     pub skeletal_ik: i32,       // 0=Off, 1=Built-in IK, 2=External Mod
@@ -72,6 +130,7 @@ impl Default for LauncherConfig {
             display_mode: 0,
             stereo_mode: 5,
             reconstruction_framework: 0,
+            framegen: FrameGeneration::default(),
             fps_lock: 1,
             vfov: 80,
             sharpness_pct: 40,
@@ -387,7 +446,10 @@ fn rt_per_eye_from(vr: &HashMap<String, String>, previous: bool) -> bool {
 
 impl LauncherConfig {
     /// The launcher may stay open while F10 saves a change for the next run.
-    pub fn sync_vr_preferences(&mut self, stereo: i32, selected: i32, rt_per_eye: bool) {
+    pub fn sync_vr_preferences(
+        &mut self, stereo: i32, selected: i32, rt_per_eye: bool,
+        framegen: FrameGeneration, kestrel_lock: i32,
+    ) {
         let vr = parse_ini_map(&local_app_data_larp().join("vr_settings.ini"));
         self.stereo_mode = if stereo == self.stereo_mode {
             vr.get("stereo_mode")
@@ -406,6 +468,26 @@ impl LauncherConfig {
             rt_per_eye_from(&vr, rt_per_eye)
         } else {
             rt_per_eye
+        };
+        // Backend and multiplier are a pair. Keep the externally saved pair
+        // only if the corresponding AER controls were untouched.
+        let saved = FrameGeneration::from_ini(&vr, self.framegen);
+        let mut next = framegen;
+        if (next.backend, next.multiplier) == (self.framegen.backend, self.framegen.multiplier) {
+            next.backend = saved.backend;
+            next.multiplier = saved.multiplier;
+        }
+        if next.ofa_resolution == self.framegen.ofa_resolution {
+            next.ofa_resolution = saved.ofa_resolution;
+        }
+        self.framegen = next;
+        let saved_lock = vr.get("fps_lock").and_then(|v| v.parse::<i32>().ok())
+            .filter(|v| (0..=3).contains(v)).unwrap_or(self.fps_lock);
+        self.fps_lock = match self.stereo_mode {
+            5 => next.multiplier - 1,
+            7 if kestrel_lock == self.fps_lock.clamp(1, 2) => saved_lock.clamp(1, 2),
+            7 => kestrel_lock.clamp(1, 2),
+            _ => saved_lock,
         };
     }
 
@@ -456,7 +538,8 @@ impl LauncherConfig {
         cfg.display_mode = get_i32(&vr, "display_mode", cfg.display_mode).clamp(0, 4);
         cfg.stereo_mode = get_i32(&vr, "stereo_mode", cfg.stereo_mode).clamp(0, 7);
         cfg.reconstruction_framework = reconstruction_from(&vr, cfg.reconstruction_framework);
-        cfg.fps_lock = get_i32(&vr, "fps_lock", cfg.fps_lock).clamp(0, 2);
+        cfg.framegen = FrameGeneration::from_ini(&vr, cfg.framegen);
+        cfg.fps_lock = get_i32(&vr, "fps_lock", cfg.fps_lock).clamp(0, 3);
         cfg.vfov = get_i32(&vr, "vfov", cfg.vfov).clamp(60, 120);
         cfg.sharpness_pct = (get_f32(&vr, "sharpness", cfg.sharpness_pct as f32 / 100.0) * 100.0)
             .round()
@@ -610,6 +693,9 @@ impl LauncherConfig {
                 ("display_mode", self.display_mode.clamp(0, 4).to_string()),
                 ("stereo_mode", self.stereo_mode.to_string()),
                 ("reconstruction_framework", self.reconstruction_framework.to_string()),
+                ("framegen_backend", self.framegen.backend.to_string()),
+                ("framegen_multiplier", self.framegen.multiplier.to_string()),
+                ("ofa_resolution", self.framegen.ofa_resolution.to_string()),
                 ("fps_lock", self.fps_lock.to_string()),
                 ("vfov", self.vfov.to_string()),
                 ("sharpness", format!("{:.2}", self.sharpness_pct as f32 / 100.0)),
@@ -787,12 +873,11 @@ impl LauncherConfig {
 mod tests {
     use super::*;
 
-    #[test]
-    fn rt_per_eye_roundtrip_keeps_deferred_preference_and_reads_f10_changes() {
+    fn isolated_preferences(label: &str) -> Option<(PathBuf, PathBuf)> {
         // Isolate both settings roots and the per-process environment.
         const CHILD: &str = "LARP_TEST_RT_PREFERENCES";
         if std::env::var_os(CHILD).is_none() {
-            let root = std::env::temp_dir().join(format!("larp-vr-prefs-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("larp-vr-prefs-{label}-{}", std::process::id()));
             fs::create_dir(&root).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
@@ -804,13 +889,18 @@ mod tests {
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success() && stdout.contains("1 passed;"),
                 "{stdout}{}", String::from_utf8_lossy(&output.stderr));
-            return;
+            return None;
         }
 
         let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
         assert_eq!(local_app_data_larp(), root.join("larp"));
         assert_eq!(data_dir(), root.join("data"));
-        let path = local_app_data_larp().join("vr_settings.ini");
+        Some((root, local_app_data_larp().join("vr_settings.ini")))
+    }
+
+    #[test]
+    fn rt_per_eye_roundtrip_keeps_deferred_preference_and_reads_f10_changes() {
+        let Some((root, path)) = isolated_preferences("rt") else { return };
         update_ini_preserving(&path, None, &[("stereo_mode", "3".into())]).unwrap();
         let mut cfg = LauncherConfig::load();
         cfg.install_dir = root;
@@ -818,7 +908,7 @@ mod tests {
         assert!(cfg.rt_per_eye);
         cfg.defer_lists = 2;
         for enabled in [false, true] {
-            cfg.sync_vr_preferences(3, 0, enabled);
+            cfg.sync_vr_preferences(3, 0, enabled, cfg.framegen, cfg.fps_lock);
             cfg.save_for_mode(true).unwrap();
             let saved = LauncherConfig::load();
             assert_eq!(saved.rt_per_eye, enabled);
@@ -826,16 +916,91 @@ mod tests {
             assert_eq!(saved.defer_lists, 2);
         }
         update_ini_preserving(&path, None, &[("rt_per_eye", "0".into()), ("stereo_mode", "2".into())]).unwrap();
-        cfg.sync_vr_preferences(3, 1, true);
+        cfg.sync_vr_preferences(3, 1, true, cfg.framegen, cfg.fps_lock);
         assert_eq!(cfg.stereo_mode, 2);
         assert!(!cfg.rt_per_eye);
         assert_eq!(cfg.reconstruction_framework, 1);
-        cfg.sync_vr_preferences(5, 1, false);
+        cfg.sync_vr_preferences(5, 1, false, cfg.framegen, cfg.fps_lock);
         assert_eq!(cfg.stereo_mode, 5);
         cfg.save_for_mode(false).unwrap();
         let flat = LauncherConfig::load();
         assert!(!flat.rt_per_eye);
         assert_eq!(flat.defer_lists, 2);
+    }
+
+    #[test]
+    fn framegen_choices_match_backend_ids_and_reject_dlss_4x() {
+        for (index, backend) in [(0, 1), (1, 0)] {
+            for idx in 0..3 {
+                for (quality, percent) in [(0, 25), (1, 50)] {
+                    let fg = FrameGeneration::from_indices(index, idx, quality);
+                    assert_eq!(fg.backend, backend);
+                    assert_eq!(fg.multiplier, if backend == 0 && idx == 2 { 3 } else { idx + 2 });
+                    assert_eq!(fg.ofa_resolution, percent);
+                }
+            }
+        }
+        assert_eq!(FrameGeneration::from_indices(0, 2, 3).ofa_resolution, 50);
+        let invalid = HashMap::from([
+            ("framegen_backend".into(), "88".into()),
+            ("framegen_multiplier".into(), "4".into()),
+            ("ofa_resolution".into(), "60".into()),
+        ]);
+        assert_eq!(FrameGeneration::from_ini(&invalid, FrameGeneration::default()),
+            FrameGeneration { multiplier: 3, ..FrameGeneration::default() });
+    }
+
+    #[test]
+    fn legacy_optical_profiles_use_supported_flow_sizes() {
+        let previous = FrameGeneration::from_indices(0, 2, 0);
+        for id in [1, 2] {
+            for size in [25, 50, 75, 100] {
+                let settings = HashMap::from([
+                    ("framegen_backend".into(), id.to_string()),
+                    ("framegen_multiplier".into(), "4".into()),
+                    ("ofa_resolution".into(), size.to_string()),
+                ]);
+                let saved = FrameGeneration::from_ini(&settings, previous);
+                assert_eq!(saved.backend, 1);
+                assert_eq!(saved.multiplier, 4);
+                assert_eq!(saved.ofa_resolution, if id == 2 { 50 } else { size.min(50) });
+            }
+        }
+    }
+
+    #[test]
+    fn framegen_roundtrip_preserves_aer_choices_and_separate_kestrel_lock() {
+        let Some((root, path)) = isolated_preferences("fg") else { return };
+        update_ini_preserving(&path, None, &[("stereo_mode", "5".into()), ("fps_lock", "2".into())]).unwrap();
+        let mut cfg = LauncherConfig::load();
+        cfg.install_dir = root;
+        cfg.game_dir.clear();
+        assert_eq!(cfg.framegen, FrameGeneration { multiplier: 3, ..FrameGeneration::default() });
+
+        for fg in [FrameGeneration::from_indices(1, 1, 1), FrameGeneration::from_indices(0, 2, 0)] {
+            cfg.sync_vr_preferences(5, 1, true, fg, 1);
+            cfg.save_for_mode(true).unwrap();
+            let saved = LauncherConfig::load();
+            assert_eq!(saved.framegen, fg);
+            assert_eq!(saved.fps_lock, fg.multiplier - 1);
+        }
+        let ofa = cfg.framegen;
+        cfg.sync_vr_preferences(7, 1, true, ofa, 1);
+        cfg.save_for_mode(false).unwrap();
+        let hybrid = LauncherConfig::load();
+        assert_eq!(hybrid.framegen, ofa);
+        assert_eq!(hybrid.fps_lock, 1);
+        update_ini_preserving(&path, None, &[
+            ("stereo_mode", "2".into()), ("fps_lock", "0".into()),
+            ("framegen_backend", "1".into()), ("framegen_multiplier", "3".into()),
+            ("ofa_resolution", "75".into()),
+        ]).unwrap();
+        cfg.sync_vr_preferences(7, 1, true, ofa, 1);
+        cfg.save().unwrap();
+        let saved = LauncherConfig::load();
+        assert_eq!(saved.stereo_mode, 2);
+        assert_eq!(saved.fps_lock, 0);
+        assert_eq!(saved.framegen, FrameGeneration::from_indices(0, 1, 1));
     }
 
     #[test]

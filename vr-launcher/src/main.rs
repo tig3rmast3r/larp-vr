@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use slint::ComponentHandle;
 
-use crate::config::{LauncherConfig, game_dir_valid, local_app_data_larp, normalize_game_dir};
+use crate::config::{FrameGeneration, LauncherConfig, game_dir_valid, local_app_data_larp, normalize_game_dir};
 use crate::updater::{
     ReleaseInfo, cleanup_old_launcher, download_and_install, fetch_latest_kerosene_tag,
     fetch_latest_release, install_kerosene, is_update_available, remove_kerosene,
@@ -35,7 +35,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_display_mode(cfg.display_mode);
     ui.set_stereo_mode(cfg.stereo_mode);
     ui.set_reconstruction_framework(cfg.reconstruction_framework);
-    ui.set_dlss_fg_mult(if cfg.fps_lock == 2 { 1 } else { 0 });
+    sync_framegen_to_ui(cfg, ui);
     ui.set_vfov(cfg.vfov);
     ui.set_sharpness_pct(cfg.sharpness_pct);
     ui.set_skeletal_ik(cfg.skeletal_ik);
@@ -85,18 +85,34 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_ram_trim(cfg.ram_trim);
 }
 
+fn sync_framegen_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
+    let fg = cfg.framegen;
+    let index = |values: &[i32], n| values.iter().position(|&v| v == n).unwrap() as i32;
+    ui.set_framegen_backend_idx(index(&config::FG_BACKENDS, fg.backend));
+    ui.set_framegen_multiplier_idx(fg.multiplier - 2);
+    ui.set_ofa_resolution_idx(index(&config::OFA_RESOLUTIONS, fg.ofa_resolution));
+    ui.set_dlss_fg_mult(i32::from(cfg.fps_lock == 2));
+}
+
 fn sync_vr_preferences(ui: &MainWindow, cfg: &mut LauncherConfig) {
-    cfg.sync_vr_preferences(ui.get_stereo_mode(), ui.get_reconstruction_framework(), ui.get_rt_per_eye());
+    let framegen = FrameGeneration::from_indices(
+        ui.get_framegen_backend_idx(), ui.get_framegen_multiplier_idx(),
+        ui.get_ofa_resolution_idx(),
+    );
+    cfg.sync_vr_preferences(
+        ui.get_stereo_mode(), ui.get_reconstruction_framework(), ui.get_rt_per_eye(),
+        framegen, ui.get_dlss_fg_mult() + 1,
+    );
     ui.set_stereo_mode(cfg.stereo_mode);
     ui.set_reconstruction_framework(cfg.reconstruction_framework);
     ui.set_rt_per_eye(cfg.rt_per_eye);
+    sync_framegen_to_ui(cfg, ui);
 }
 
 fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.game_dir = ui.get_game_dir().to_string();
     cfg.display_mode = ui.get_display_mode();
     sync_vr_preferences(ui, cfg);
-    cfg.fps_lock = if ui.get_dlss_fg_mult() == 1 { 2 } else { 1 };
     cfg.vfov = ui.get_vfov();
     cfg.sharpness_pct = ui.get_sharpness_pct();
     cfg.skeletal_ik = ui.get_skeletal_ik();

@@ -345,6 +345,15 @@ mod tests {
     #[test]
     #[ignore = "requires NVIDIA DLSS-G and LARP_DLSS_PATH; run in isolation"]
     fn post_afw_gpu() {
+        // The isolated test exe lacks the game's Agility SDK data exports.
+        // Use the same staged SDK as the OSR probe when present.
+        if std::env::current_exe().unwrap().with_file_name("D3D12").join("D3D12Core.dll").is_file() {
+            unsafe {
+                let mut sdk: Option<ID3D12SDKConfiguration> = None;
+                D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut sdk).unwrap();
+                sdk.unwrap().SetSDKVersion(620, windows::core::s!(".\\D3D12\\")).unwrap();
+            }
+        }
         let device = &crate::host::offline_host().unwrap().device;
         println!("{}", crate::dlss::prepare().unwrap());
         let tex = |format| {

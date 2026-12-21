@@ -98,6 +98,7 @@ use crate::object::This;
 const MOST_GENERATED: u32 = 3;
 
 pub(crate) mod afw;
+mod optical_pacing;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -297,6 +298,7 @@ fn unavailable_status(why: &str) -> String {
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
     if crate::vr::active() && crate::vr::afw_fg_selected() {
+        if let Some(status) = crate::vr::framegen::status() { return status; }
         return afw::status().into();
     }
     if crate::vr::active() && !crate::vr::ofxr_allow_dlssfg() && ASKED.load(Relaxed) != 0 {
@@ -360,7 +362,7 @@ fn fsr_version() -> String {
 /// generated ones fill the lock's refreshes exactly (1/2 -> 2x, 1/3 -> 3x).
 fn asked() -> u32 {
     if crate::vr::active() && (!crate::vr::stereo_true() || crate::vr::screen_view()) && crate::vr::ofxr_allow_dlssfg() {
-        match crate::vr::fps_lock_mode() {
+        match crate::vr::presentation_lock_mode() {
             1 => return 1,
             2 => return 2,
             _ => {}
@@ -2446,8 +2448,8 @@ pub(crate) fn present(
     {
         side.release_images();
     }
-    // VR FPS lock (OXFR-style pacing), with or without frame generation: when the game renders
-    // faster than `refresh / N` (N = 2 or 3, F10 -> VR Adv), pace real presents to exact
+    // VR FPS lock, with or without frame generation: when the game renders
+    // faster than `refresh / N` (N = 2, 3 or 4), pace real presents to exact
     // `N * display_period` of the headset's live refresh BEFORE locking `PRESENTING`, so
     // `pacer()` can flip the generated frames on the refresh grid with no pulldown judder.
     static LAST_VR_FG_BEAT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -2465,7 +2467,16 @@ pub(crate) fn present(
     } else {
         crate::vr::fps_lock_headset_frames()
     };
-    if let (Some(frames), Some(lock_period)) = (synced, crate::vr::fps_lock_period()) {
+    let lock_period = crate::vr::fps_lock_period();
+    if let Some(period) = lock_period
+        && crate::vr::pd_fg_selected() && crate::vr::framegen::backend() != 0 && !crate::vr::screen_view()
+    {
+        // A late optical worker may complete several xrWaitFrame calls close
+        // together. Its wakeups alone cannot limit the real frame rate.
+        LAST_HEADSET_SEQ.store(0, Relaxed);
+        *held(&LAST_VR_FG_BEAT) = None;
+        optical_pacing::pace(period, synced);
+    } else if let (Some(frames), Some(lock_period)) = (synced, lock_period) {
         let last = LAST_HEADSET_SEQ.load(Relaxed);
         let now_seq = crate::vr::headset_frame_seq();
         // Late (or first) frames resync instead of hurrying to catch up.
@@ -2476,7 +2487,7 @@ pub(crate) fn present(
         };
         LAST_HEADSET_SEQ.store(reached, Relaxed);
         *LAST_VR_FG_BEAT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    } else if let Some(lock_period) = crate::vr::fps_lock_period() {
+    } else if let Some(lock_period) = lock_period {
         LAST_HEADSET_SEQ.store(0, Relaxed);
         let beat_period = lock_period;
         let deadline = {
