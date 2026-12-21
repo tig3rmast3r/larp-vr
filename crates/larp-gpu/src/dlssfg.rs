@@ -915,11 +915,6 @@ pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispat
             let cam = current_camera();
             let near = d.planes[0].min(d.planes[1]);
             let far = d.planes[0].max(d.planes[1]);
-            let game_pitch_rad = cam.and_then(|c| {
-                let fwd_up = c.matrix[1][2];
-                let p = fwd_up.clamp(-1.0, 1.0).asin();
-                p.is_finite().then_some(p)
-            });
             // Raw AER vectors map current pixels to the previous (opposite) eye.
             let afw = crate::vr::afw_enabled();
             let pd = afw && crate::vr::pd_fg_selected();
@@ -956,7 +951,6 @@ pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispat
                 far,
                 fov_rad: d.fov,
                 depth_inverted: d.depth_inverted,
-                game_pitch_rad,
                 cam_mtx: cam.map(|c| c.matrix),
                 seq: 0,
             };
@@ -1628,7 +1622,7 @@ struct Presenting {
     /// Direct NGX DLSS-G per-eye feature slots for VR (so Left and Right eyes keep independent history).
     vr_ngx_features: [Option<Arc<NgxDlssFeature>>; 2],
     vr_eye_earlier: [Option<View>; 2],
-    vr_eye_poses: [Option<([f32; 4], [f32; 4])>; 2],
+    vr_eye_poses: [Option<(u32, [f32; 4], [f32; 4])>; 2],
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     warp_field: Option<crate::framewarp::field::Field>,
@@ -1826,8 +1820,8 @@ impl Presenting {
                 (age, frac)
             }
         };
-        let exact_q = self.vr_eye_poses[eye].map(|(qp, qc)| {
-            if matches!(shown, Shown::Kept) {
+        let exact_q = self.vr_eye_poses[eye].map(|(space, qp, qc)| {
+            let pose = if matches!(shown, Shown::Kept) {
                 qc
             } else {
                 // When the head is nearly still (< 0.12 deg between real frames), lock the
@@ -1839,7 +1833,8 @@ impl Presenting {
                 } else {
                     crate::vr::nlerp_pose(qp, qc, fg_frac)
                 }
-            }
+            };
+            (space, pose)
         });
         if crate::vr::active() && !crate::overlay::menu_shown() && crate::vr::should_skip_desktop_present() {
             let entered = Instant::now();
@@ -2624,6 +2619,7 @@ pub(crate) fn present(
     };
     let reset = p.anew[eye] || inputs.reset || earlier_view.is_none();
     if crate::vr::active() {
+        let space = crate::vr::local_epoch();
         let qc = crate::vr::lookup_near_pose(view.near);
         let qp = if reset {
             qc
@@ -2634,7 +2630,7 @@ pub(crate) fn present(
                 .or(qc)
         };
         p.vr_eye_poses[eye] = match (qp, qc) {
-            (Some(a), Some(b)) => Some((a, b)),
+            (Some(a), Some(b)) => Some((space, a, b)),
             _ => None,
         };
     } else {

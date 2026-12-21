@@ -22,6 +22,7 @@ pub(crate) fn prewarm_hybrid() {
 mod prediction;
 pub use prediction::{camera_prediction,set_camera_prediction,observe_camera};
 mod comfort;
+mod center;
 pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
 mod pd;
 mod ofxr_osr;
@@ -187,6 +188,7 @@ pub fn take_time_of_day_request() -> Option<(i32, i32, i32)> {
     }
 }
 static RECENTER_REQ: AtomicBool = AtomicBool::new(false);
+static RESET_NEXT_GUIDE: AtomicBool = AtomicBool::new(false);
 static RECENTER_VK: AtomicI32 = AtomicI32::new(0x77);     // VK_F8
 
 /// Head-tracking yaw/pitch deltas (micro-radians) consumed by `larp-hle::mousehook`.
@@ -344,6 +346,12 @@ static LATEST_HEAD_Q: Mutex<XrQuaternionf> = Mutex::new(XrQuaternionf::IDENTITY)
 /// near-plane pose tag), eliminating ATW latency guessing at any framerate (18/30/60/120 FPS)!
 const CAM_POSE_SLOTS: usize = 64;
 static CAM_POSE_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Only LOCAL changes invalidate absolute ATW stamps. A manual F8 rebase
+/// leaves the runtime's coordinates intact.
+static LOCAL_EPOCH: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn local_epoch() -> u32 {
+    LOCAL_EPOCH.load(Ordering::Acquire)
+}
 static CAM_POSE_RING: Mutex<[Option<XrQuaternionf>; CAM_POSE_SLOTS]> = Mutex::new([None; CAM_POSE_SLOTS]);
 /// Monotonic counter incremented on every `vr::update_depth` so `submit_frame_inner` detects when
 /// DLSS/FSR is off (depth not updating) and still alternates AER eyes cleanly.
@@ -360,6 +368,7 @@ pub struct HeadDriveState {
     pub pitch: f32,
     pub right_stick_active: bool,
     pub recenter_gen: u32,
+    pub local_epoch: u32,
 }
 
 static HEAD_DRIVE_STATE: Mutex<HeadDriveState> = Mutex::new(HeadDriveState {
@@ -368,6 +377,7 @@ static HEAD_DRIVE_STATE: Mutex<HeadDriveState> = Mutex::new(HeadDriveState {
     pitch: 0.0,
     right_stick_active: false,
     recenter_gen: 0,
+    local_epoch: 0,
 });
 static RECENTER_GEN: AtomicU32 = AtomicU32::new(0);
 
@@ -377,11 +387,11 @@ pub fn head_drive_state() -> HeadDriveState {
 
 /// Stamps the given OpenXR head orientation (`[x, y, z, w]`) into `CAM_POSE_RING` and returns the
 /// 6-bit tag (`0..63`) to pack into `camFrame.near` bits `1..6`.
-pub fn stamp_cam_render_pose_q(q_arr: [f32; 4]) -> u32 {
+pub fn stamp_cam_render_pose_q(q_arr: [f32; 4], space: u32) -> u32 {
     let q = q_norm(XrQuaternionf { x: q_arr[0], y: q_arr[1], z: q_arr[2], w: q_arr[3] });
     let tag = CAM_POSE_SEQ.fetch_add(1, Ordering::Relaxed) & 63;
     let mut ring = CAM_POSE_RING.lock().unwrap_or_else(|e| e.into_inner());
-    ring[tag as usize] = Some(q);
+    ring[tag as usize] = (space == local_epoch()).then_some(q);
     tag
 }
 
@@ -2189,9 +2199,6 @@ pub(crate) struct DepthSnapshot {
     pub far: f32,
     pub fov_rad: f32,
     pub depth_inverted: bool,
-    /// Actual in-game camera pitch (radians, +up / -down) read from the title's live Camera matrix,
-    /// used for closed-loop absolute horizon locking so pitch never drifts after fights/animations.
-    pub game_pitch_rad: Option<f32>,
     /// Live 4x4 `grcViewport` camera matrix (rows: right, up, back, world pos) for AER ASW motion reprojection.
     pub cam_mtx: Option<[[f32; 4]; 4]>,
     /// Monotonic sequence number assigned in `update_depth` for `CS_Splat` caching.
@@ -2326,6 +2333,9 @@ pub(crate) fn update_depth(mut snap: DepthSnapshot) {
     let mut g = LATEST_DEPTH.lock().unwrap_or_else(|e| e.into_inner());
     // Publish the sequence and its textures in the same critical section.
     g.seq += 1;
+    if RESET_NEXT_GUIDE.swap(false, Ordering::AcqRel) {
+        snap.reset = true;
+    }
     snap.seq = g.seq;
     g.snapshot = Some(snap);
 }
@@ -2427,7 +2437,7 @@ struct SharedFrame {
     height: u32,
     depth: Option<DepthSnapshot>,
     live_fov_rad: Option<f32>,
-    stamped_q: Option<XrQuaternionf>,
+    stamped_q: Option<(u32, XrQuaternionf)>,
     is_gen: bool,
     fence_val: u64,
     pose_ms: u64,
@@ -2553,7 +2563,7 @@ pub(crate) fn submit_frame_eye(
     fg_age_ms: u64,
     fg_frac: f32,
     explicit_eye: Option<usize>,
-    exact_q: Option<[f32; 4]>,
+    exact_q: Option<(u32, [f32; 4])>,
 ) {
     submit_frame_inner(host, shown, Some(shown_state), ui_plane.map(|(r, s)| (r, Some(s))), &[], &[], format, fg_age_ms, fg_frac, explicit_eye, exact_q);
 }
@@ -2583,7 +2593,7 @@ fn submit_frame_inner(
     fg_age_ms: u64,
     fg_frac: f32,
     explicit_eye: Option<usize>,
-    exact_q: Option<[f32; 4]>,
+    exact_q: Option<(u32, [f32; 4])>,
 ) {
     if !active() {
         return;
@@ -2889,12 +2899,13 @@ fn submit_frame_inner(
     // Prefer the bit-exact frame-bound `exact_q` passed directly by `dlssfg` (100% synchronized
     // to `pictures.kept` & `pictures.generated` with 0ms error and zero async `LATEST_DEPTH` race!).
     // When DLSS-FG is off (`Host::present`), read `d.near` directly from the synchronously presented frame.
-    let stamped_q = if let Some(q) = exact_q {
-        Some(q_norm(XrQuaternionf { x: q[0], y: q[1], z: q[2], w: q[3] }))
+    let space = local_epoch();
+    let stamped_q = if let Some((epoch, q)) = exact_q {
+        Some((epoch, q_norm(XrQuaternionf { x: q[0], y: q[1], z: q[2], w: q[3] })))
     } else if let Some(ref d) = depth {
-        lookup_stamped_pose(d.near)
+        lookup_stamped_pose(d.near).map(|q| (space, q))
     } else if let Some(cam) = live_cam {
-        lookup_stamped_pose_prev(cam.near.abs().max(0.001))
+        lookup_stamped_pose_prev(cam.near.abs().max(0.001)).map(|q| (space, q))
     } else {
         None
     };
@@ -3054,7 +3065,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
 
     HEAD_LIVE.store(true, Ordering::Release);
     let mut fence_val = 0u64;
-    let mut ref_quat: Option<XrQuaternionf> = None;
+    let mut center = center::Center::default();
     let mut overlay_ref_quat: Option<XrQuaternionf> = None;
     let mut ref_pos: Option<[f32; 3]> = None;
     let mut hold_pos: [f32; 3] = [0.0; 3];
@@ -3068,7 +3079,6 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     // Right stick turn, latched with hysteresis so a thumb resting on a VR stick never flickers it
     // (a flicker lets the first-person anchor absorb the body catch-up: the view drifts in yaw).
     let mut stick_latched = false;
-    let mut last_game_pitch: Option<f32> = None;
     let mut gpu_inputs = Vec::<DepthSnapshot>::new();
     // Framework selection is fixed for this process. Stereo modes can
     // still change live, including entering/leaving post-stereo FG.
@@ -3106,11 +3116,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     // `mailbox.active_aer_slots[1]` while in non-AER Depth 3D mode (cleared whenever AER is active).
     let mut d3d_prev_color: Option<(u32, ID3D12Resource, u32, u32, u64)> = None;
     let mut d3d_prev_depth: Option<DepthSnapshot> = None;
-    let mut recenter_level_frames: u32 = 0;
-    let mut recenter_anchor_frames: u32 = 0;
-    let mut pitch_still_frames: u32 = 0;
     let mut recenter_was_down = false;
-    let mut prev_raw_head: Option<(XrQuaternionf, [f32; 3], bool)> = None;
+    let mut prev_raw_head: Option<(XrQuaternionf, [f32; 3], bool, u64)> = None;
     // Adaptive One-Euro micro-jitter filters for 6DoF head position & camera orientation
     // (eliminates sub-mm / sub-0.05 deg tracker noise when looking straight at something,
     // while scaling cutoff up immediately on real head movement for zero lag).
@@ -3280,6 +3287,68 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             }
             xr.apply_haptics(l_amp, r_amp, now_ms);
         }
+        // A runtime can also jump LOCAL without an event. Only compare consecutive
+        // live samples; a tracking dropout or a long frame is not a recenter.
+        let mut space_changed = frame.space_changed;
+        if frame.raw_orientation_valid {
+            if let Some((pq, pp, pos_ok, t)) = prev_raw_head
+                && now_ms.saturating_sub(t) <= 50
+            {
+                let dot = (pq.x*head_q.x + pq.y*head_q.y + pq.z*head_q.z + pq.w*head_q.w).abs().min(1.0);
+                let angle = 2.0 * dot.acos();
+                let distance = if frame.raw_position_valid && pos_ok {
+                    (raw_head_pos[0]-pp[0]).hypot(raw_head_pos[1]-pp[1]).hypot(raw_head_pos[2]-pp[2])
+                } else {
+                    0.0
+                };
+                if !space_changed && (angle > 0.78 || distance > 0.35) {
+                    space_changed = true;
+                    vr_log(&format!("vr: LOCAL pose jump ({:.1} deg, {distance:.2} m)", angle.to_degrees()));
+                }
+            }
+            prev_raw_head = Some((head_q, raw_head_pos, frame.raw_position_valid, now_ms));
+        } else {
+            prev_raw_head = None;
+        }
+        let requested = RECENTER_REQ.swap(false, Ordering::AcqRel);
+        if space_changed {
+            // While waiting for valid tracking, never apply the old LOCAL
+            // heading to the new coordinate system.
+            center.heading = None;
+            overlay_ref_quat = None;
+            let mut ring = CAM_POSE_RING.lock().unwrap_or_else(|e| e.into_inner());
+            LOCAL_EPOCH.fetch_add(1, Ordering::AcqRel);
+            ring.fill(None);
+        }
+        let recentered = center.update(
+            requested || space_changed,
+            frame.raw_orientation_valid.then_some(frame.views[0].pose.orientation),
+            frame.raw_position_valid.then_some(raw_head_pos),
+            six_dof(),
+        );
+        if recentered || space_changed {
+            filt_pos = None;
+            filt_cam_q = None;
+            last_ypr = None;
+            aim_start_ms = None;
+            aim_anchor_head_yp = None;
+            aim_shift_cur = 0.0;
+            GUN_AIM_DECOUPLED.store(false, Ordering::Release);
+            AIM_RETICLE_ACTIVE.store(false, Ordering::Release);
+            VIEW_DECOUPLE_YAW_URAD.store(0, Ordering::Relaxed);
+            VIEW_DECOUPLE_PITCH_URAD.store(0, Ordering::Relaxed);
+            clear_head_delta();
+            for a in &SIX_DOF_OFFSET_01MM { a.store(0, Ordering::Relaxed); }
+            for a in &ROOM_STEP_STICK_1E4 { a.store(0, Ordering::Relaxed); }
+            ref_pos = None;
+            POSE_HISTORY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            last_atw_target_ms = 0;
+            last_warp_copy_val = 0;
+            prev_asw_left = None;
+            smooth_asw_vel = [0.0; 3];
+            osr_controller.invalidate();
+            RESET_NEXT_GUIDE.store(true, Ordering::Release);
+        }
         let head_pos = if frame.position_valid {
             if let Some(fp) = filt_pos {
                 let dt = (now_ms.saturating_sub(filt_pos_ms) as f32 * 0.001).clamp(0.002, 0.1);
@@ -3311,84 +3380,25 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             filt_pos = None;
             raw_head_pos
         };
-        // Detect OpenXR runtime system recenter snaps directly (even if the runtime does not emit
-        // `REFERENCE_SPACE_CHANGE_PENDING` or snaps `LOCAL` space after the event): a human head
-        // cannot jump > 14 deg or > 25 cm in a single 11-14 ms tick.
-        let mut pose_snapped = false;
-        if frame.orientation_valid {
-            if let Some((pq, pp, ppos_ok)) = prev_raw_head {
-                let dot = (pq.x * head_q.x + pq.y * head_q.y + pq.z * head_q.z + pq.w * head_q.w)
-                    .abs()
-                    .min(1.0);
-                let ang = 2.0 * dot.acos();
-                let pos_jump = if frame.position_valid && ppos_ok {
-                    let dx = head_pos[0] - pp[0];
-                    let dy = head_pos[1] - pp[1];
-                    let dz = head_pos[2] - pp[2];
-                    (dx * dx + dy * dy + dz * dz).sqrt()
-                } else {
-                    0.0
-                };
-                if ang > 0.78 || pos_jump > 0.35 {
-                    pose_snapped = true;
-                    vr_log(&format!(
-                        "vr: OpenXR system recenter pose-snap detected (ang={:.1} deg, pos={:.2} m)",
-                        ang.to_degrees(),
-                        pos_jump
-                    ));
-                }
-            }
-            prev_raw_head = Some((head_q, head_pos, frame.position_valid));
-        } else {
-            prev_raw_head = None;
-        }
         let overlay_open = crate::overlay::menu_shown();
         let modes = FrameModes { display: DISPLAY_MODE.load(Ordering::Relaxed), stereo: stereo_mode() };
-        if RECENTER_REQ.swap(false, Ordering::AcqRel) || pose_snapped || ref_quat.is_none() {
-            RECENTER_GEN.fetch_add(1, Ordering::Relaxed);
-            recenter_level_frames = 45;
-            // Re-anchor `ref_quat` and `overlay_ref_quat` for ~200 ms (15 frames) so if
-            // `REFERENCE_SPACE_CHANGE_PENDING` arrived before the runtime snapped the pose,
-            // we still lock onto the exact post-snap gaze.
-            recenter_anchor_frames = 15;
-            ref_quat = Some(head_q);
-            if frame.position_valid {
-                ref_pos = Some(head_pos);
-                hold_pos = head_pos;
+        if recentered {
+            let generation = RECENTER_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if frame.raw_position_valid {
+                ref_pos = Some(raw_head_pos);
+                hold_pos = raw_head_pos;
             }
             if overlay_open {
                 overlay_ref_quat = Some(head_q);
             }
-            last_ypr = None;
-            aim_start_ms = None;
-            aim_anchor_head_yp = None;
-            GUN_AIM_DECOUPLED.store(false, Ordering::Release);
-            VIEW_DECOUPLE_YAW_URAD.store(0, Ordering::Relaxed);
-            VIEW_DECOUPLE_PITCH_URAD.store(0, Ordering::Relaxed);
-            clear_head_delta();
-            if let Ok(mut h) = POSE_HISTORY.lock() {
-                h.clear();
-            }
-            last_atw_target_ms = 0;
-            record_pose_sample(now_ms, head_q);
-        } else {
-            record_pose_sample(now_ms, head_q);
-            if recenter_anchor_frames > 0 {
-                recenter_anchor_frames -= 1;
-                ref_quat = Some(head_q);
-                if overlay_open {
-                    overlay_ref_quat = Some(head_q);
-                }
-                if frame.position_valid {
-                    ref_pos = Some(head_pos);
-                    hold_pos = head_pos;
-                }
-                last_ypr = None;
-                RECENTER_GEN.fetch_add(1, Ordering::Relaxed);
-                clear_head_delta();
-            }
+            let (yaw, pitch, roll) = quat_to_ypr(head_q);
+            vr_log(&format!(
+                "vr: level recenter #{generation} display_ns={} yaw={:.2} live_pitch={:.2} live_roll={:.2} xyz={raw_head_pos:.3?}",
+                frame.predicted_display_time, yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees()
+            ));
         }
-        if ref_pos.is_none() && frame.position_valid {
+        record_pose_sample(now_ms, head_q);
+        if ref_pos.is_none() && frame.raw_position_valid {
             ref_pos = Some(head_pos);
             hold_pos = head_pos;
         }
@@ -3420,11 +3430,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         let active_ref = if overlay_open {
             overlay_ref_quat.unwrap_or(head_q)
         } else {
-            ref_quat.unwrap_or(XrQuaternionf::IDENTITY)
+            center.heading.unwrap_or(head_q)
         };
         // Smooth tiny sub-0.05 deg IMU/optical micro-tremor on the quaternion driving the title's
         // camera (OpenXR ATW still uses raw `head_q` for 0-latency display warp).
-        let cam_head_q = if frame.orientation_valid && !pose_snapped {
+        let cam_head_q = if frame.orientation_valid {
             if let Some(fq) = filt_cam_q {
                 let dt = (now_ms.saturating_sub(filt_cam_ms) as f32 * 0.001).clamp(0.002, 0.1);
                 let dot = (fq.x * head_q.x + fq.y * head_q.y + fq.z * head_q.z + fq.w * head_q.w)
@@ -3467,12 +3477,13 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             pitch,
             right_stick_active,
             recenter_gen: RECENTER_GEN.load(Ordering::Relaxed),
+            local_epoch: local_epoch(),
         };
 
         let head_on = modes.display == 0 && camera_hook_recently_live() && !overlay_open && !in_cutscene();
         // Re-zero 6DoF origin whenever gameplay head-tracking starts (so headset sitting on desk
         // during loading never leaves the player 0.75 m too tall!).
-        if head_on && !was_head_on && frame.position_valid {
+        if head_on && !was_head_on && frame.raw_position_valid {
             ref_pos = Some(head_pos);
             hold_pos = head_pos;
         }
@@ -3503,11 +3514,6 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             if let Some((ly, lp)) = last_ypr {
                 let dy = wrap_pi(yaw - ly);
                 let dp = pitch - lp;
-                if dp.abs() < 0.0025 {
-                    pitch_still_frames = pitch_still_frames.saturating_add(1);
-                } else {
-                    pitch_still_frames = 0;
-                }
                 if dy.abs() > dead_rad || dp.abs() > dead_rad {
                     dy_head = dy;
                     dp_head = dp;
@@ -3515,13 +3521,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 }
             } else {
                 last_ypr = Some((yaw, pitch));
-                pitch_still_frames = 0;
             }
             let gamepad_aiming = GAMEPAD_AIMING.load(Ordering::Relaxed)
                 || (cs.active && (cs.left_trigger > 0.15 || cs.right_trigger > 0.15));
             let tp_aiming = !in_veh && third_person_active() && gamepad_aiming && !gun_aiming;
             THIRD_PERSON_AIMING.store(tp_aiming, Ordering::Relaxed);
-            let (dy_add, mut dp_add) = if gun_aiming {
+            let (dy_add, dp_add) = if gun_aiming {
                 // Match the drawn attachment when present. Keep the original
                 // controller mapping for sessions without skeletal tracking.
                 let started = *aim_start_ms.get_or_insert(now_ms);
@@ -3617,20 +3622,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 VIEW_DECOUPLE_PITCH_URAD.store(0, Ordering::Relaxed);
                 (0.0, 0.0)
             };
-            // One-shot horizon pitch leveling right after VR Recenter (never runs during normal
-            // up/down head movement so vertical look has zero bounce or overshoot!).
-            if recenter_level_frames > 0 && !gun_aiming && !right_stick_active && !third_person_active() && !in_veh {
-                recenter_level_frames -= 1;
-                if let Some(gp) = last_game_pitch {
-                    let err = (pitch - gp).clamp(-1.2, 1.2);
-                    if err.abs() > 0.03 {
-                        let corr = (err * 0.06).clamp(-0.035, 0.035);
-                        dp_add += corr * gain;
-                    } else {
-                        recenter_level_frames = 0;
-                    }
-                }
-            }
+            // First-person pitch is already driven by vrcam's absolute head
+            // target and body residual. A second correction here would fight it.
             if dy_add != 0.0 || dp_add != 0.0 {
                 let dy_u = (dy_add * 1e6).round().clamp(-1_500_000.0, 1_500_000.0) as i32;
                 let dp_u = (dp_add * 1e6).round().clamp(-1_500_000.0, 1_500_000.0) as i32;
@@ -3667,9 +3660,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         hold_pos[1] - rp[1],
                         hold_pos[2] - rp[2],
                     ];
-                    let (_, _, head_roll) = quat_to_ypr(head_q);
-                    let head_no_roll = q_norm(q_mul(head_q, q_from_z_roll(-head_roll)));
-                    let d_cam = q_rotate(q_conj(head_no_roll), delta_room);
+                    let d_cam = center::camera_offset(
+                        cam_head_q, delta_room, !third_person_active() && !in_veh,
+                    );
                     let ws = world_scale();
                     for i in 0..3 {
                         let v = (d_cam[i] * ws).clamp(-1.25, 1.25);
@@ -3699,7 +3692,6 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             for a in &ROOM_STEP_STICK_1E4 {
                 a.store(0, Ordering::Relaxed);
             }
-            pitch_still_frames = 0;
             // F10 overlay / menus / title screen / 3D Screen mode: room-fixed 3D window.
             q_to_mat3(rel_q)
         };
@@ -4077,16 +4069,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         let mut midpoint_q = None;
         let mut submitted_pair = None;
         if let Some((color, color_r, ui_tex, format, src_w, src_h, depth_snap, live_fov_rad, copy_val, pose_ms_l, pose_ms_r, stamped_l, stamped_r, dt_game_ms, asw_l, asw_r, asw_stale)) = src_snap {
-            last_game_pitch = depth_snap.as_ref().and_then(|d| d.game_pitch_rad).or_else(|| {
-                crate::dlssfg::current_camera().and_then(|cam| {
-                    let m = cam.matrix;
-                    let up = [m[1][0], m[1][1], m[1][2]];
-                    let back = [m[2][0], m[2][1], m[2][2]];
-                    let fwd_up = if up[2].abs() >= up[1].abs() { -back[2] } else { -back[1] };
-                    let p = fwd_up.clamp(-1.0, 1.0).asin();
-                    p.is_finite().then_some(p)
-                })
-            });
+            let space = local_epoch();
+            let stamped_l = center::current_pose(stamped_l, space);
+            let stamped_r = center::current_pose(stamped_r, space);
             // Native OpenXR hardware ATW (`render_poses = atw_render_q`) for silky-smooth Depth 3D + DLSS-FG
             // AND unified AER ATW: in AER, `asw_qr` rotates ONLY the older eye into the newer eye's exact
             // frame (`q_fresh`) so OpenXR's hardware ATW warps both eyes cleanly together!

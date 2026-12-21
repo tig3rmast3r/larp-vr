@@ -330,7 +330,6 @@ mod tests {
             far: 100.,
             fov_rad: 1.,
             depth_inverted: true,
-            game_pitch_rad: None,
             cam_mtx: None,
         };
         let mut controller = Controller::default();

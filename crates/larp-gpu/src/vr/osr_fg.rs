@@ -360,7 +360,6 @@ fn post_osr_gpu() {
                 jitter: [0.25, -0.125],
                 vectors_jittered: false,
                 depth_inverted: true,
-                game_pitch_rad: None,
                 near: f32::from_bits((0.05_f32.to_bits() & !127) | (seq as u32) << 1 | eye),
                 far: 1000.,
                 fov_rad: 80_f32.to_radians(),

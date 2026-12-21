@@ -14,7 +14,7 @@
 //!   letting right-hand VR motion controls aim the gun without moving your head camera!
 
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// RVA of `CViewportGame::PropagateFromCamFrame(camFrame* frame, camBaseCamera* cam, CViewportGame* vp)`.
 const PROPAGATE_CAM_FRAME_RVA: usize = 0x04A2_47E0;
@@ -28,6 +28,7 @@ static ORIG: AtomicUsize = AtomicUsize::new(0);
 static LOGGED_FIRST_6DOF: AtomicBool = AtomicBool::new(false);
 static LOGGED_FIRST_AER: AtomicBool = AtomicBool::new(false);
 static AIM_ANCHOR_BASIS: Mutex<Option<[[f32; 4]; 3]>> = Mutex::new(None);
+static AIM_RECENTER_GEN: AtomicU32 = AtomicU32::new(0);
 static AIM_PREV_GTA_YAW: Mutex<Option<f32>> = Mutex::new(None);
 #[derive(Clone, Copy)]
 struct FpAnchor {
@@ -242,6 +243,13 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             }
             (cur_hd, cur_off)
         };
+        // A held trigger can re-enter decoupled aim in the same display tick.
+        // Rebase at the same camera generation as the Synced left/right pair.
+        if AIM_RECENTER_GEN.swap(hd.recenter_gen, Ordering::Relaxed) != hd.recenter_gen {
+            *AIM_ANCHOR_BASIS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *AIM_PREV_GTA_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *LAST_DECOUPLED_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         let tp_in_place_basis = |f: &[[f32; 4]; 4]| -> Option<[[f32; 4]; 3]> {
             if in_vehicle {
                 return vehicle_basis(f, hd.yaw, hd.pitch, veh_tilt());
@@ -512,7 +520,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         // 3. True Geometric Stereo (AER / Synced Sequential) eye shift + bit-exact OpenXR pose
         //    tag stamped into `camFrame.near` bits `1..6` (64-slot ring) for ALL VR modes (Depth 3D,
         //    Mono, AER, Synced) so `dlssfg` binds the exact rendered `head_q` directly to each frame!
-        let pose_tag = larp_gpu::vr::stamp_cam_render_pose_q(hd.head_q);
+        let pose_tag = larp_gpu::vr::stamp_cam_render_pose_q(hd.head_q, hd.local_epoch);
         let shifted = larp_gpu::vr::aer_next_eye_shift();
         let eye_bit = if let Some((eye, eye_shift_m)) = shifted {
             let right = f[0];

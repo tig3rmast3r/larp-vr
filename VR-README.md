@@ -177,6 +177,8 @@ These features draw on ideas from [Kestrel Next v0.20.1](https://github.com/nian
 | Toggle **First / Third Person** | `F7` | `F10 → VR → Camera Perspective` |
 | Toggle **Performance Overlay** | `F9` | `F10 → VR → Performance Overlay` |
 
+**Recenter** sets the current head position and horizontal forward direction once. Look toward the direction you want to face and press **F8**, use the gamepad shortcut, or select **F10 → VR → Recenter VR View**. The horizon stays level when you straighten your head. A tilted head at reset does not tilt the world. The request waits for fresh tracking and a usable horizontal direction if you are looking straight up or down. SteamVR changes to the OpenXR LOCAL space use the same level origin when the change takes effect.
+
 *(The gamepad menu chord suppresses weapon-wheel / gun draw inputs while opening the menu.)*
 
 ### VR Controller Mapping (Quest/Touch, Index, WMR, Vive)
@@ -191,7 +193,7 @@ These features draw on ideas from [Kestrel Next v0.20.1](https://github.com/nian
 | **Left Menu Button** (or **Left Grip + Right Grip + A**) | `MENU` (Pause / hold for Map — use Grips + A on Steam Link) |
 | **Right Thumbrest (or capacitive A+B rest) + Left Stick** | **D-Pad** (Up / Down / Left / Right) |
 | **Left Grip + Right Grip + X** | `VIEW` / **Toggle F10 VR Menu** |
-| **Left Grip + Right Grip + Y** | **Recenter VR View** |
+| **Both Grips + Y** or **D-Pad Modifier + Y** | **Recenter VR View** (left Y on Touch, left B on Index). On controllers without a mapped Y, use F8 or the VR menu. |
 | **Right Controller on Map Screen** | **Laser Pointer** — point to aim cursor, tap **Right Trigger** to set a waypoint, hold **Right Trigger + move** to pan, **Right Stick Up/Down** to zoom |
 
 #### Unarmed Melee (Fist-Swing) Tips

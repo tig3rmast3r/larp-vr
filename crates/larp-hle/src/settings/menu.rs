@@ -854,7 +854,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::HandMarkers => ("VR Hand Markers", "Shows a small sphere at each tracked controller and a short pointer on the right hand, so you can see where your hands are."),
         VrRow::MotionControls => ("Controller Aim (LT)", "Hold LT and point your right VR controller to aim: about 0.1 s after LT the gun turns to where the controller points and keeps following it."),
         VrRow::DpadMod => ("D-Pad Modifier", "Choose whether resting on the Right Thumbrest, A+B Touch, or Both activates Left Stick D-Pad + Menu/Recenter."),
-        VrRow::Recenter => ("Recenter VR View", "Resets forward orientation (also D-Pad Modifier + Y or LB+RB+Y)."),
+        VrRow::Recenter => ("Recenter VR View", "Set position and forward direction while keeping the horizon level. F8, LB+RB+Y or both grips + Y."),
         VrRow::WorldScale => ("World Scale", "Scales stereo IPD separation (1.00x = real-world scale)."),
         VrRow::HudScale => ("VR HUD Scale", "Pulls the title's HUD and F9 overlay inward into the headset sweet spot."),
         VrRow::Sharpening => ("VR Sharpening", "Post-warp contrast-adaptive sharpening strength inside the headset."),
@@ -1517,7 +1517,7 @@ fn act_on_vr(s: &mut State, page: usize, act: u32) {
     } else if act & CONFIRM != 0 {
         if matches!(row, VrRow::Recenter) {
             larp_gpu::vr::recenter();
-            s.menu.note = Some("VR view recentered.".to_owned());
+            s.menu.note = Some("Recenter requested. Look forward with tracking active.".to_owned());
         } else {
             s.menu.edit = Some(vr_current_idx(s, row));
         }

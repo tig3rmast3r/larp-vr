@@ -194,7 +194,6 @@ fn combined_gpu_readback() {
                 far: 1000.,
                 fov_rad: 2.0 * (h as f32 * 0.06 / 64.0).atan(),
                 depth_inverted: true,
-                game_pitch_rad: None,
                 cam_mtx: Some([
                     [1., 0., 0., 0.],
                     [0., 1., 0., 0.],
