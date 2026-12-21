@@ -96,17 +96,26 @@ impl History {
         Some((pos, angles))
     }
 }
-pub fn observe_camera(m: M, hd: HeadDriveState) {
+pub fn observe_camera(m: M, hd: HeadDriveState, base_forward: Option<[f32; 4]>) {
     if camera_prediction() == 0 || !super::stereo_aer() {
         return;
     }
     let sector = m[3][3].to_bits();
+    // After a local head rotation, subtracting Euler angles misidentifies
+    // head yaw as game pitch. Predict only motion of the original game view.
+    let (yaw, pitch) = match base_forward {
+        Some(f) => (f[1].atan2(f[0]), f[2].clamp(-1., 1.).asin()),
+        None => (
+            wrap_pi(m[1][1].atan2(m[1][0]) - hd.yaw),
+            m[1][2].clamp(-1., 1.).asin() - hd.pitch,
+        ),
+    };
     let coords = [
         m[3][0] + 32. * (sector as i16 as f32),
         m[3][1] + 32. * ((sector >> 16) as i16 as f32),
         m[3][2],
-        wrap_pi(m[1][1].atan2(m[1][0]) - hd.yaw),
-        m[1][2].clamp(-1., 1.).asin() - hd.pitch,
+        yaw,
+        pitch,
     ];
     if coords.iter().all(|x| x.is_finite()) {
         HISTORY

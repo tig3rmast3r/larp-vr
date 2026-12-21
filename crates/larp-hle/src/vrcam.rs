@@ -193,6 +193,93 @@ fn vehicle_basis(f: &[[f32; 4]; 4], hd_yaw: f32, hd_pitch: f32, tilt_scale: f32)
     ])
 }
 
+/// On foot, the stick pitches the base camera. Turn around that camera's
+/// up axis, then nod around the turned right axis. Rotating around world Z
+/// instead makes the centre of the scene trace an arc when looking sideways.
+/// The headset's physical roll is already applied in the display warp.
+fn third_person_look(f: &[[f32; 4]; 4], yaw: f32, pitch: f32) -> Option<[[f32; 4]; 3]> {
+    let [fx, fy, fz, _] = f[1];
+    let horizontal = fx.hypot(fy);
+    if horizontal <= 1e-4 || !horizontal.is_finite() || !fz.is_finite() {
+        return None;
+    }
+    let length = horizontal.hypot(fz);
+    let right = [fy / horizontal, -fx / horizontal, 0.0];
+    let forward = [fx / length, fy / length, fz / length];
+    let up = [
+        right[1] * forward[2],
+        -right[0] * forward[2],
+        horizontal / length,
+    ];
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let mut basis = [f[0], f[1], f[2]];
+    for i in 0..3 {
+        let turned = forward[i] * cy - right[i] * sy;
+        basis[0][i] = right[i] * cy + forward[i] * sy;
+        basis[1][i] = turned * cp + up[i] * sp;
+        basis[2][i] = up[i] * cp - turned * sp;
+    }
+    Some(basis)
+}
+
+#[cfg(test)]
+mod third_person_tests {
+    use super::*;
+
+    fn camera(yaw: f32, pitch: f32) -> [[f32; 4]; 4] {
+        let (s, c) = yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+        [
+            [c, s, 0., 11.],
+            [-s * cp, c * cp, sp, 12.],
+            [s * sp, -c * sp, cp, 13.],
+            [3., 5., 8., 21.],
+        ]
+    }
+
+    fn dot(a: [f32; 4], b: [f32; 4]) -> f32 {
+        a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+    }
+
+    #[test]
+    fn third_person_stick_pitch_keeps_horizontal_head_sweep_on_one_scanline() {
+        for heading in [-2.7, 0., 1.8] {
+            for tilt in [-65f32, -35., 0., 35., 65.] {
+                let game = camera(heading, tilt.to_radians());
+                for angle in (-80..=80).step_by(5) {
+                    let yaw = (angle as f32).to_radians();
+                    let [right, forward, up] = third_person_look(&game, yaw, 0.).unwrap();
+                    // Track the point originally straight ahead in the rotated view.
+                    let z = dot(game[1], forward);
+                    assert!((dot(game[1], up) / z).abs() < 1e-5);
+                    assert!((dot(game[1], right) / z - yaw.tan()).abs() < 1e-5);
+                    assert!((dot(up, game[2]) - 1.).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn third_person_yaw_then_nod_is_rigid_and_keeps_title_lanes() {
+        let game = camera(0.7, 0.8);
+        for yaw in [-1.57, -0.5, 0., 0.6, 1.57] {
+            for pitch in [-0.9f32, 0., 0.9] {
+                let basis = third_person_look(&game, yaw, pitch).unwrap();
+                for i in 0..3 {
+                    assert_eq!(basis[i][3], game[i][3]);
+                    assert!((dot(basis[i], basis[i]) - 1.).abs() < 1e-5);
+                    assert!(dot(basis[i], basis[(i+1)%3]).abs() < 1e-5);
+                }
+                assert!((dot(basis[1], game[2]) - pitch.sin()).abs() < 1e-5);
+                assert!((dot(basis[2], game[2]) - pitch.cos()).abs() < 1e-5);
+                assert!(dot(basis[0], game[2]).abs() < 1e-5);
+            }
+        }
+        assert!(third_person_look(&[[0.;4];4], 0., 0.).is_none());
+    }
+}
+
 unsafe extern "C" fn propagate_cam_frame_hook(
     frame: *mut [[f32; 4]; 4],
     cam: *mut u8,
@@ -285,6 +372,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                 rot_z(up1, cy, sy),
             ])
         };
+        let mut base_forward = None;
         if let Some((dyaw, dpitch)) = larp_gpu::vr::view_decouple_state() {
             *FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
             larp_gpu::vr::set_cam_residual(0.0, 0.0);
@@ -375,12 +463,16 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                 // `mousehook` fighting the vehicle's heading).
                 // While aiming in third-person (`third_person_aiming()`), keep `f[0..3]` aligned
                 // with the title's real aim camera so the aiming reticle and bullet trajectory match 100%!
-                if in_vehicle || !larp_gpu::vr::third_person_aiming() {
-                    if let Some(basis) = tp_in_place_basis(f) {
-                        f[0] = basis[0];
-                        f[1] = basis[1];
-                        f[2] = basis[2];
-                    }
+                let basis = if in_vehicle {
+                    tp_in_place_basis(f)
+                } else if !larp_gpu::vr::third_person_aiming() {
+                    base_forward = Some(f[1]);
+                    third_person_look(f, hd.yaw, hd.pitch)
+                } else {
+                    None
+                };
+                if let Some(basis) = basis {
+                    f[..3].copy_from_slice(&basis);
                 }
             } else {
                 // First-Person VR: lock `camFrame[0..3]` directly to exact 1:1 OpenXR head
@@ -455,7 +547,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             }
         }
 
-        larp_gpu::vr::observe_camera(*f,hd);
+        larp_gpu::vr::observe_camera(*f, hd, base_forward);
 
         // 2. True in-engine 6DoF head position offset along the camera basis:
         //    camFrame rows: [0]=right (+X), [1]=forward (-Z), [2]=up (+Y), [3]=position.
