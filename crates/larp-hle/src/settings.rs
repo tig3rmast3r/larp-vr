@@ -28,6 +28,7 @@
 
 mod file;
 mod menu;
+mod vr_output;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -70,6 +71,9 @@ struct Opt {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        if matches!(self.def.target, Target::OutputSize { .. }) && vr_output::automatic(self) {
+            return Some(vr_output::current());
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -528,7 +532,7 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
-    let opts = options(&path, &file);
+    let opts = options_for_mode(&path, &file, larp_gpu::vr::active());
     for o in &opts {
         ours(o.def.target, o.written());
         if o.def.key == "frame_rate" {
@@ -542,8 +546,17 @@ pub fn load(path: PathBuf) {
 /// The last valid file choice wins, with environment overrides taking
 /// precedence through `Opt::written` on both startup paths.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
+    options_for_mode(path, file, false)
+}
+
+fn options_for_mode(path: &Path, file: &file::File, vr: bool) -> Vec<Opt> {
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
+        .map(|def| if vr && matches!(def.target, Target::OutputSize { .. }) {
+            vr_output::definition(def)
+        } else {
+            def
+        })
         .map(|def| Opt {
             def,
             wanted: None,
@@ -657,8 +670,12 @@ fn install(path: PathBuf, file: file::File, mut opts: Vec<Opt>) {
         }
     }
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+        let given = match o.written() {
+            Some(v) => {
+                let source = if o.env.is_some() { "LARP_RESOLUTION" } else { "settings.ini / preset" };
+                let mode = if vr_output::automatic(o) { " (Auto, OpenXR)" } else { "" };
+                format!("{} from {source}{mode}", o.number(v))
+            }
             None => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
@@ -674,17 +691,13 @@ fn install(path: PathBuf, file: file::File, mut opts: Vec<Opt>) {
     });
 }
 
-/// The output size this run asks for (the environment's); `None` where the
-/// title keeps its own saved one. Known from [`load`] on.
+/// The effective launch size, including the OpenXR recommendation. An F10
+/// change only affects the next start, just like the title's back buffers.
 pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env
-        .as_ref()
-        .map(|(_, v)| *v)
-        .or_else(|| o.wanted.map(|i| o.def.choices[i].value))
-        .map(size_of)
+    o.written().map(size_of)
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the

@@ -941,8 +941,75 @@ pub struct OpenXrSession {
 // SAFETY: OpenXR handles are thread-safe when synchronized by our mutex in `vr::mod`.
 unsafe impl Send for OpenXrSession {}
 
+fn stereo_views(fns: &Functions, instance: XrInstance, system: XrSystemId) -> Result<[XrViewConfigurationView; 2], String> {
+    let mut views = [XrViewConfigurationView {
+        ty: XR_TYPE_VIEW_CONFIGURATION_VIEW,
+        next: ptr::null_mut(),
+        recommendedImageRectWidth: 0,
+        maxImageRectWidth: 0,
+        recommendedImageRectHeight: 0,
+        maxImageRectHeight: 0,
+        recommendedSwapchainSampleCount: 1,
+        maxSwapchainSampleCount: 1,
+    }; 2];
+    let mut count = 0;
+    // SAFETY: PRIMARY_STEREO has two views. The runtime receives the exact
+    // array capacity, and both output headers are initialized.
+    let r = unsafe {
+        (fns.enum_view_configs)(instance, system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+            views.len() as u32, &mut count, views.as_mut_ptr())
+    };
+    if !xr_succeeded(r) || count != views.len() as u32 {
+        return Err(format!("xrEnumerateViewConfigurationViews failed (XrResult={r}, count={count})"));
+    }
+    Ok(views)
+}
+
+fn common_extent(views: [(u32, u32, u32, u32); 2]) -> Result<(u32, u32), String> {
+    // Alternating eyes share one scene buffer. Both recommendations have
+    // to fit without exceeding the limits of either view.
+    let [(w, h, mw, mh), (x, y, mx, my)] = views;
+    let extent = (w.max(x), h.max(y));
+    if w.min(x) == 0 || h.min(y) == 0 || extent.0 > mw.min(mx) || extent.1 > mh.min(my) {
+        return Err(format!("incompatible OpenXR stereo extents {views:?}"));
+    }
+    Ok(extent)
+}
+
+/// Query the game output before device creation. The normal VR worker starts
+/// after the first Present, too late to change the title's render targets.
+pub fn recommended_size() -> Result<(u32, u32), String> {
+    let (module, instance, system, fns, _) = OpenXrSession::connect()?;
+    let views = stereo_views(&fns, instance, system);
+    // SAFETY: the query created no session or children. Retire the instance
+    // before unloading its function pointers, also on enumeration failure.
+    unsafe {
+        (fns.destroy_instance)(instance);
+        FreeLibrary(module);
+    }
+    common_extent(views?.map(|v| (
+        v.recommendedImageRectWidth, v.recommendedImageRectHeight, v.maxImageRectWidth, v.maxImageRectHeight,
+    )))
+}
+
+#[cfg(test)]
+mod recommended_size_tests {
+    use super::common_extent;
+
+    #[test]
+    fn one_render_size_for_both_real_eyes() {
+        let eye = (2856, 2440, 4096, 4096);
+        assert_eq!(common_extent([eye, eye]), Ok((2856, 2440)));
+        assert_eq!(common_extent([eye, (2900, 2420, 4096, 4096)]), Ok((2900, 2440)));
+        assert!(common_extent([eye, (0, 2440, 4096, 4096)]).is_err());
+        assert!(common_extent([eye, (2800, 2440, 2800, 4096)]).is_err());
+    }
+}
+
 impl OpenXrSession {
-    pub fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, eye_scale: f32, src_max_dim: u32) -> Result<Self, String> {
+    // Both the pre-launch query and the actual session must use the same
+    // loader, application identity, extension negotiation and HMD.
+    fn connect() -> Result<(HMODULE, XrInstance, XrSystemId, Functions, bool), String> {
         let (module, loaded_path) = load_openxr_library()?;
         tracing::info!(path = %loaded_path.display(), "vr: loaded OpenXR loader");
 
@@ -1006,10 +1073,6 @@ impl OpenXrSession {
             unsafe { FreeLibrary(module) };
             return Err(format!("xrCreateInstance failed (XrResult={r}); is SteamVR / OpenXR runtime running?"));
         }
-        if eye_gaze_ext {
-            super::vr_log("vr: OpenXR XR_EXT_eye_gaze_interaction enabled (dynamic eye-tracked foveation ready)");
-        }
-
         let load_all = || -> Result<Functions, String> {
             unsafe {
                 Ok(Functions {
@@ -1056,7 +1119,12 @@ impl OpenXrSession {
         let fns = match load_all() {
             Ok(f) => f,
             Err(e) => {
-                unsafe { FreeLibrary(module) };
+                unsafe {
+                    if let Ok(destroy) = load_proc::<PfnDestroyInstance>(get_proc, instance, c"xrDestroyInstance") {
+                        destroy(instance);
+                    }
+                    FreeLibrary(module);
+                }
                 return Err(e);
             }
         };
@@ -1076,6 +1144,14 @@ impl OpenXrSession {
             return Err(format!("xrGetSystem(HMD) failed (XrResult={r}); no VR headset detected"));
         }
 
+        Ok((module, instance, system_id, fns, eye_gaze_ext))
+    }
+
+    pub fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, eye_scale: f32, src_max_dim: u32) -> Result<Self, String> {
+        let (module, instance, system_id, fns, eye_gaze_ext) = Self::connect()?;
+        if eye_gaze_ext {
+            super::vr_log("vr: OpenXR XR_EXT_eye_gaze_interaction enabled (dynamic eye-tracked foveation ready)");
+        }
         // OpenXR spec mandates calling xrGetD3D12GraphicsRequirementsKHR before xrCreateSession.
         let mut reqs = XrGraphicsRequirementsD3D12KHR {
             ty: XR_TYPE_GRAPHICS_REQUIREMENTS_D3D12_KHR,
@@ -1146,58 +1222,15 @@ impl OpenXrSession {
         }
 
         // Query recommended stereo eye dimensions.
-        let mut view_count = 0u32;
-        let r = unsafe {
-            (fns.enum_view_configs)(
-                instance,
-                system_id,
-                XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
-                0,
-                &mut view_count,
-                ptr::null_mut(),
-            )
-        };
-        if !xr_succeeded(r) || view_count < 2 {
-            unsafe {
-                (fns.destroy_space)(space);
-                (fns.destroy_session)(session);
-                (fns.destroy_instance)(instance);
-                FreeLibrary(module);
+        let views = stereo_views(&fns, instance, system_id).inspect_err(|_| unsafe {
+            if view_space != XR_NULL_HANDLE {
+                (fns.destroy_space)(view_space);
             }
-            return Err(format!("xrEnumerateViewConfigurationViews failed (XrResult={r}, count={view_count})"));
-        }
-        let mut views = vec![
-            XrViewConfigurationView {
-                ty: XR_TYPE_VIEW_CONFIGURATION_VIEW,
-                next: ptr::null_mut(),
-                recommendedImageRectWidth: 0,
-                maxImageRectWidth: 0,
-                recommendedImageRectHeight: 0,
-                maxImageRectHeight: 0,
-                recommendedSwapchainSampleCount: 1,
-                maxSwapchainSampleCount: 1,
-            };
-            view_count as usize
-        ];
-        let r = unsafe {
-            (fns.enum_view_configs)(
-                instance,
-                system_id,
-                XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
-                view_count,
-                &mut view_count,
-                views.as_mut_ptr(),
-            )
-        };
-        if !xr_succeeded(r) {
-            unsafe {
-                (fns.destroy_space)(space);
-                (fns.destroy_session)(session);
-                (fns.destroy_instance)(instance);
-                FreeLibrary(module);
-            }
-            return Err(format!("xrEnumerateViewConfigurationViews fill failed (XrResult={r})"));
-        }
+            (fns.destroy_space)(space);
+            (fns.destroy_session)(session);
+            (fns.destroy_instance)(instance);
+            FreeLibrary(module);
+        })?;
 
         // Prefer R8G8B8A8_UNORM_SRGB so the OpenXR compositor treats our sRGB-encoded
         // game pixels as sRGB (no double-gamma / washed-out blacks!). Our compute shader

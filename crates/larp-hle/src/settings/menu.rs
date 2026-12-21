@@ -287,7 +287,7 @@ fn resolution_opt(s: &State) -> Option<usize> {
 }
 
 /// Indices into `resolution`'s `choices` that are VR resolutions:
-/// 1.08:1 HMD-matched presets (3840x3552 ladder) and 4:3 presets (`w * 3 == h * 4`).
+/// OpenXR Auto, 1.08:1 HMD-matched presets and 4:3 presets.
 fn vr_resolution_indices(s: &State) -> Vec<usize> {
     let Some(o) = resolution_opt(s) else { return Vec::new() };
     s.opts[o]
@@ -296,6 +296,9 @@ fn vr_resolution_indices(s: &State) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(i, c)| {
+            if c.text == "auto" {
+                return Some(i);
+            }
             let (ws, hs) = c.text.split_once('x')?;
             let w: u64 = ws.parse().ok()?;
             let h: u64 = hs.parse().ok()?;
@@ -332,7 +335,10 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             if let Some(o) = resolution_opt(s) {
                 vr_resolution_indices(s)
                     .into_iter()
-                    .map(|i| s.opts[o].def.choices[i].text.to_owned())
+                    .map(|i| match s.opts[o].def.choices[i].text {
+                        "auto" => "Auto (OpenXR)".to_owned(),
+                        text => text.to_owned(),
+                    })
                     .collect()
             } else {
                 vec!["2688x2496".into()]
@@ -481,7 +487,12 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
                 .iter()
                 .position(|&i| s.opts[o].def.choices[i].text == "2688x2496")
                 .unwrap_or(0);
-            let Some(real_idx) = s.opts[o].wanted else { return default_pos };
+            let opt = &s.opts[o];
+            let selected = match &opt.env {
+                Some((text, _)) => opt.def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text)),
+                None => opt.wanted,
+            };
+            let Some(real_idx) = selected else { return default_pos };
             indices.iter().position(|&i| i == real_idx).unwrap_or(default_pos)
         }),
         VrRow::StereoMode => {
@@ -614,9 +625,15 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         }
         VrRow::Resolution => {
             if let Some(o) = resolution_opt(s) {
+                if s.opts[o].env.is_some() {
+                    s.menu.note = Some("Fixed by LARP_RESOLUTION for this launch.".to_owned());
+                    return;
+                }
                 let real_idx = vr_resolution_indices(s).get(idx).copied();
                 change(s, o, real_idx);
-                s.menu.note = Some("Resolution saved — takes effect on next restart.".to_owned());
+                if s.opts[o].wanted == real_idx {
+                    s.menu.note = Some("Resolution saved — takes effect on next restart.".to_owned());
+                }
             }
             return;
         }

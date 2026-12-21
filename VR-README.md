@@ -6,6 +6,12 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod, rebased on 
 
 ---
 
+## Headset resolution
+
+Select **Auto (OpenXR headset)** under **VR Output Resolution**, or **Auto (OpenXR)** in F10 → VR → Resolution. At the next launch the game queries OpenXR and uses the larger recommendation along each axis for both eyes. The headset must be connected and the runtime ready. If the recommendation is unavailable or unsupported, that launch uses 2688×2496 and records the reason in the VR log. The saved choice stays on Auto.
+
+The fixed sizes, flat mode and upscaler setting are independent. An explicit `LARP_RESOLUTION` takes precedence for the current launch.
+
 ## Update from v0.9.7
 
 Close LARP. Move the old **shader-replace** folder outside the installation. Extract **larp-vr-v0.9.8-update-from-v0.9.7-win64.zip** over your v0.9.7 folder and keep the existing D3D12, dlss and fsr folders. Use the standalone archive for older versions.

@@ -110,11 +110,9 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.pose_export = ui.get_pose_export();
     cfg.skip_intro = ui.get_skip_intro();
 
-    cfg.vr_resolution = config::VR_RESOLUTIONS
-        .get(ui.get_vr_resolution_idx() as usize)
-        .copied()
-        .unwrap_or("3072x2848")
-        .to_string();
+    let vr_idx = config::sync_vr_resolution(&cfg.vr_resolution, ui.get_vr_resolution_idx());
+    cfg.vr_resolution = config::VR_RESOLUTIONS[vr_idx].to_owned();
+    ui.set_vr_resolution_idx(vr_idx as i32);
     cfg.flat_resolution = config::FLAT_RESOLUTIONS
         .get(ui.get_flat_resolution_idx() as usize)
         .copied()

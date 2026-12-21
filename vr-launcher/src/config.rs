@@ -239,7 +239,7 @@ fn update_ini_preserving(path: &Path, section_if_new: Option<&str>, updates: &[(
     fs::write(path, content).with_context(|| format!("write {}", path.display()))
 }
 
-pub const VR_RESOLUTIONS: [&str; 16] = [
+pub const VR_RESOLUTIONS: [&str; 17] = [
     "default",
     "1440x1080",
     "1600x1200",
@@ -256,7 +256,32 @@ pub const VR_RESOLUTIONS: [&str; 16] = [
     "4992x4608",
     "5376x4960",
     "5760x5312",
+    "auto",
 ];
+
+// F10 writes the shared picture setting. A subsequent flat launch may have
+// replaced it, in which case restore the launcher's separate VR preference.
+fn vr_resolution_from<'a>(picture: Option<&'a str>, saved: Option<&'a str>) -> Option<&'a str> {
+    picture.filter(|s| VR_RESOLUTIONS[1..].iter().any(|r| r.eq_ignore_ascii_case(s)))
+        .or_else(|| saved.filter(|s| !s.trim().is_empty()))
+}
+
+// F10 can change settings.ini while the launcher stays open. An explicit
+// change in the dropdown takes precedence over that file on the next launch.
+fn resolution_on_save(previous: &str, selected: usize, picture: Option<&str>) -> usize {
+    let Some(choice) = VR_RESOLUTIONS.get(selected) else { return 6 };
+    if !choice.eq_ignore_ascii_case(previous.trim()) {
+        return selected;
+    }
+    vr_resolution_from(picture, None)
+        .and_then(|value| VR_RESOLUTIONS.iter().position(|r| r.eq_ignore_ascii_case(value)))
+        .unwrap_or(selected)
+}
+
+pub fn sync_vr_resolution(previous: &str, selected: i32) -> usize {
+    let pic = parse_ini_map(&find_settings_ini());
+    resolution_on_save(previous, selected as usize, pic.get("resolution").map(String::as_str))
+}
 
 pub const FLAT_RESOLUTIONS: [&str; 7] = [
     "default",
@@ -487,10 +512,11 @@ impl LauncherConfig {
 
         // launcher_env.ini
         let env = parse_ini_map(&app_dir.join("launcher_env.ini"));
-        if let Some(v) = env.get("vr_resolution")
-            && !v.trim().is_empty()
-        {
-            cfg.vr_resolution = v.clone();
+        if let Some(v) = vr_resolution_from(
+            pic.get("resolution").map(String::as_str),
+            env.get("vr_resolution").map(String::as_str),
+        ) {
+            cfg.vr_resolution = v.to_owned();
         }
         if let Some(v) = env.get("flat_resolution")
             && !v.trim().is_empty()
@@ -708,5 +734,31 @@ impl LauncherConfig {
             .unwrap_or_default()
             .trim()
             .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headset_resolution_survives_flat_launch_and_respects_f10_changes() {
+        assert_eq!(vr_resolution_from(Some("auto"), Some("3072x2848")), Some("auto"));
+        assert_eq!(vr_resolution_from(Some("2560x1440"), Some("auto")), Some("auto"));
+        assert_eq!(vr_resolution_from(Some("3072x2848"), Some("auto")), Some("3072x2848"));
+        assert_eq!(vr_resolution_from(None, None), None);
+        assert!(!FLAT_RESOLUTIONS.contains(&"auto"));
+    }
+
+    #[test]
+    fn open_launcher_preserves_f10_resolution_unless_dropdown_changed() {
+        let index = |s: &str| VR_RESOLUTIONS.iter().position(|&r| r == s).unwrap();
+        let auto = index("auto");
+        let fixed = index("3072x2848");
+        assert_eq!(resolution_on_save("3072x2848", fixed, Some("auto")), auto);
+        assert_eq!(resolution_on_save("auto", auto, Some("3072x2848")), fixed);
+        assert_eq!(resolution_on_save("auto", fixed, Some("auto")), fixed);
+        assert_eq!(resolution_on_save("auto", auto, Some("2560x1440")), auto);
+        assert_eq!(resolution_on_save("auto", auto, None), auto);
     }
 }

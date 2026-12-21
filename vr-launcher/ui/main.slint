@@ -670,7 +670,7 @@ export component MainWindow inherits Window {
 
                         SettingRow {
                             title: "VR Output Resolution";
-                            subtitle: "Used when clicking Launch in VR. OpenXR swapchain auto-matches 1:1.";
+                            subtitle: "Auto uses the headset's recommended resolution per eye at startup.";
                             ComboBox {
                                 width: 250px;
                                 model: [
@@ -689,7 +689,8 @@ export component MainWindow inherits Window {
                                     "4608x4256 (VR SS 4.6K)",
                                     "4992x4608 (VR SS 5.0K)",
                                     "5376x4960 (VR SS 5.4K)",
-                                    "5760x5312 (VR Extreme 5.8K)"
+                                    "5760x5312 (VR Extreme 5.8K)",
+                                    "Auto (OpenXR headset)"
                                 ];
                                 current-index <=> root.vr-resolution-idx;
                             }
