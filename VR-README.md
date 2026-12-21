@@ -21,6 +21,10 @@ Lucia tracking has been tested with simulated alternate skeletons. In-game confi
    - If placed next to your `Game\` folder, it launches immediately.
    - Otherwise, paste the path to your `Game` folder (or the game executable) once — `Launch-VR.cmd` saves it automatically to `game_path.txt` and `%LOCALAPPDATA%\larp\game_path.txt` for 1-click launches going forward.
 
+### Custom data folder
+
+When `LARP_DATA_DIR` is set, the VR launcher reads and writes the picture settings under that folder and passes the same path to the game. With no override, it uses `%LOCALAPPDATA%\larp\data`. The VR configuration and shader cache keep their usual locations. The launcher also respects an existing `RUST_LOG` filter.
+
 ## PureDark AFW for LARP VR v0.9.8
 
 **AER + PureDark AFW + DLSS FG** is the default for new profiles. Existing profiles keep their selection. Change it in **F10 → VR → Stereo Projection**. Use DLSS Super Resolution or DLAA with a DLSS Frame Generation capable NVIDIA GPU. To upgrade, extract the standalone ZIP into a fresh folder. Your saved settings remain in `%LOCALAPPDATA%\larp`.

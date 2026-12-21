@@ -2,7 +2,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{GAME_EXE, LauncherConfig, local_app_data_larp, normalize_game_dir};
+use crate::config::{GAME_EXE, LauncherConfig, data_dir, normalize_game_dir};
 
 pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
     let larp_exe = cfg.install_dir.join("larp.exe");
@@ -44,10 +44,11 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
         cmd.env("LARP_FSR_PATH", &fsr_dir);
     }
 
-    let data_dir = local_app_data_larp().join("data");
-    cmd.env("LARP_DATA_DIR", &data_dir);
+    cmd.env("LARP_DATA_DIR", data_dir());
     cmd.env("LARP_TITLE_WATCHDOG", "0");
-    cmd.env("RUST_LOG", "warn,larp_gpu::vr=info");
+    if std::env::var_os("RUST_LOG").is_none_or(|v| v.is_empty()) {
+        cmd.env("RUST_LOG", "warn,larp_gpu::vr=info");
+    }
 
     if vr_mode {
         cmd.env("LARP_VR", "1");

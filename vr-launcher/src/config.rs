@@ -151,8 +151,17 @@ pub fn game_dir_valid(dir: &str) -> bool {
     normalize_game_dir(dir).join(GAME_EXE).is_file()
 }
 
+// Resolve a relative override before the child changes its working directory.
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("LARP_DATA_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|dir| std::path::absolute(&dir).unwrap_or(dir))
+        .unwrap_or_else(|| local_app_data_larp().join("data"))
+}
+
 pub fn find_settings_ini() -> PathBuf {
-    let data_dir = local_app_data_larp().join("data");
+    let data_dir = data_dir();
     if let Ok(entries) = fs::read_dir(&data_dir) {
         for entry in entries.flatten() {
             let candidate = entry.path().join("settings.ini");
