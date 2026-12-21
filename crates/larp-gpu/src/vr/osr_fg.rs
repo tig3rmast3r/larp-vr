@@ -304,11 +304,26 @@ pub(super) fn interpolate(
 #[test]
 #[ignore = "requires bundled OSR, NVIDIA DLSS-G and LARP_DLSS_PATH"]
 fn post_osr_gpu() {
+    check_osr_generator(Probe::Dlss);
+}
+
+#[test]
+#[ignore = "requires bundled OSR and PureDark on D3D12. Run in isolation"]
+fn live_framework_gpu() {
+    check_osr_generator(Probe::Switch);
+}
+
+#[cfg(test)]
+enum Probe { Dlss, Switch }
+
+#[cfg(test)]
+fn check_osr_generator(probe: Probe) {
     use std::sync::Arc;
     use windows::core::Interface;
 
-    super::OSR_AT_LAUNCH.store(true, std::sync::atomic::Ordering::Relaxed);
-    super::set_stereo_mode(5);
+    let switching = matches!(probe, Probe::Switch);
+    super::set_reconstruction_framework(1);
+    super::set_stereo_mode(if switching { 2 } else { 5 });
     super::set_fps_lock_mode(1);
     // The test runner lacks the two Agility SDK data exports of larp.exe.
     unsafe {
@@ -317,7 +332,9 @@ fn post_osr_gpu() {
         sdk.unwrap().SetSDKVersion(620, s!(".\\D3D12\\")).unwrap();
     }
     let device = &host::offline_host().unwrap().device;
-    println!("{}", crate::dlss::prepare().unwrap());
+    if matches!(probe, Probe::Dlss) {
+        println!("{}", crate::dlss::prepare().unwrap());
+    }
     let mut osr_controller = super::ofxr_osr::Controller::default();
     osr_controller.initialize();
     let mut post = Interpolator::default();
@@ -348,7 +365,8 @@ fn post_osr_gpu() {
     unsafe {
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&Default::default()).unwrap();
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-        for seq in 1..=8 {
+        let length = match probe { Probe::Dlss => 8, Probe::Switch => 16 };
+        for seq in 1..=length {
             let eye = ((seq - 1) % 2) as u32;
             let x = if eye == 0 { -0.034 } else { 0.034 };
             let f = DepthSnapshot {
@@ -378,25 +396,33 @@ fn post_osr_gpu() {
                 afw_baseline: 0.068,
                 ..Default::default()
             };
-            let other = osr_controller.render(
-                device,
-                &queue,
-                &fence,
-                seq - 1,
-                &color,
-                &f,
-                &c,
-                22.,
-                &mut held,
-            );
-            assert_eq!(other.is_some(), seq >= 3, "OSR guide {seq}");
             let alloc: ID3D12CommandAllocator = device
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 .unwrap();
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .unwrap();
-            if let Some(other) = other.as_ref() {
+            if switching && matches!(seq, 5 | 9 | 13) {
+                assert_eq!(fence.GetCompletedValue(), seq - 1);
+                super::set_reconstruction_framework(u32::from(seq == 9));
+                super::pd::invalidate();
+                osr_controller.detach();
+                post = Default::default();
+                assert!(!osr_controller.has_inputs());
+            }
+            let other = if super::osr_selected() {
+                let result = osr_controller.render(device, &queue, &fence, seq - 1, &color, &f, &c, 22., &mut held);
+                assert_eq!(result.is_some(), matches!(seq, 3..=8 | 11..), "OSR guide {seq}");
+                result
+            } else {
+                let result = super::pd::record(device, &queue, &list, &color, &f, &c,
+                    &color, previous.as_ref().unwrap());
+                assert!(result.is_some(), "AFW guide {seq}");
+                result
+            };
+            if switching {
+                println!("seq={seq} osr={} reconstructed={}", super::osr_selected(), other.is_some());
+            } else if let Some(other) = other.as_ref() {
                 let pair = if eye == 0 {
                     [&color, other]
                 } else {
@@ -415,6 +441,7 @@ fn post_osr_gpu() {
             previous = Some(f);
         }
     }
+    if switching { return; }
     println!(
         "OSR pairs=6, generated={generated}, resets={:?}",
         post.take_resets()

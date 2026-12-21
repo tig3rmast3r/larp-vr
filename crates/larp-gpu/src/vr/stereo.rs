@@ -298,6 +298,12 @@ pub(super) fn create_default_resource(
 }
 
 impl StereoResources {
+    // The full-warp key has no provider identity. The very same mailbox
+    // pair and head pose can be shown by a different provider after F10.
+    pub(super) fn invalidate_cache(&mut self) {
+        self.last_warp_key = None;
+    }
+
     pub fn new(
         device: &ID3D12Device,
         eye_w: u32,

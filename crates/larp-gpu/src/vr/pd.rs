@@ -1,7 +1,10 @@
 use super::*;
 use std::ffi::c_void;
 
+static LAST_STATUS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 unsafe extern "C" {
+    fn larp_pd_invalidate();
     fn larp_pd_warp(
         device: *mut c_void,
         queue: *mut c_void,
@@ -31,6 +34,13 @@ unsafe extern "C" {
         old_y: f32,
         refl_params: *const f32,
     ) -> i32;
+}
+
+/// Begin a new AFW history on the VR worker after the display fence retires.
+pub(super) fn invalidate() {
+    // SAFETY: the single VR worker also owns all calls to record and interpolate.
+    unsafe { larp_pd_invalidate() };
+    LAST_STATUS.store(0, Ordering::Relaxed);
 }
 
 pub(super) fn bypass_distance() -> f32 {
@@ -133,9 +143,8 @@ pub(super) fn record(
             refl_params.as_ptr(),
         )
     };
-    static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
     let state = status.min(1);
-    if LAST.swap(state, Ordering::Relaxed) != state {
+    if LAST_STATUS.swap(state, Ordering::Relaxed) != state {
         let describe = |t: &ID3D12Resource| {
             let desc = unsafe { t.GetDesc() };
             format!("{}x{}/fmt{}", desc.Width, desc.Height, desc.Format.0)

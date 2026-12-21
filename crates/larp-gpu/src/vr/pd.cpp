@@ -190,6 +190,19 @@ void setView(View &v, XMMATRIX world, XMMATRIX proj)
     XMStoreFloat4x4(&v.clipToView, XMMatrixInverse(nullptr, proj));
 }
 } // namespace
+
+// The VR worker has retired the previous display submission. Keep the
+// process-global plugin and its allocations, but never replay the old pair or
+// carry jitter across a framework switch, even for an identical sequence.
+extern "C" void larp_pd_invalidate() noexcept
+{
+    s.result = nullptr;
+    s.seq = 0;
+    s.eye = -1;
+    s.reflMode = 0;
+    s.prevX = s.prevY = s.prevFov = 0;
+}
+
 extern "C" int larp_pd_warp(ID3D12Device *device, ID3D12CommandQueue *queue, List *list, Resource *color,
                             Resource *depth, Resource *motion, UINT rw, UINT rh, const float *matrix, float fov,
                             float nearZ, float farZ, float baseline, float scaleX, float scaleY, int eye, UINT64 seq,

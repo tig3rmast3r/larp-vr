@@ -816,11 +816,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::ConsoleProfile => ("Console Profile", "Switch between Xbox Series X, Xbox Series S (lighter LODs for higher FPS), and PS5 Pro (VR-Tuned: higher textures/water/hair/shadows without heavy RR/RT/BVH)."),
         VrRow::Resolution => ("Resolution", "Output render resolution (takes effect on next start; saved to settings.ini)."),
         VrRow::StereoMode => ("Stereo Projection", "AER alternates eyes. Select AFW or OSR under Reconstruction Framework. FrameGen adds intermediate stereo pairs."),
-        VrRow::ReconstructionFramework => ("Reconstruction Framework", if larp_gpu::vr::osr_selected() {
-            "OSR is selected for this run. Restart the game to change the reconstruction framework."
-        } else {
-            "AFW is selected for this run. Restart the game to change the reconstruction framework."
-        }),
+        VrRow::ReconstructionFramework => ("Reconstruction Framework", "Switch between AFW and OSR during play. Reconstruction history warms up again. FrameGen settings stay the same."),
         VrRow::NonlinearOuter => ("Nonlinear Outer Density", "Restart from launcher. Lower resolution outside the fovea box. Mild (3/4) uses the custom lighting shader; Strong (1/2) & Extreme (1/4) save more pixels."),
         VrRow::NonlinearGrid => ("Nonlinear Grid Layout", "Restart from launcher. Columns warps X only (faster). 2D Grid warps X and Y (9-tile broadcast)."),
         VrRow::NonlinearGaze => ("Nonlinear Gaze Tracking", "Restart from launcher. Shifts the high-res fovea band toward OpenXR eye gaze (up to +/-1/8 screen)."),
@@ -1899,6 +1895,14 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+fn vr_when(item: VrRow) -> (&'static str, Tone) {
+    match item {
+        VrRow::Resolution | VrRow::ConsoleProfile | VrRow::RtHistoryFix | VrRow::RtReflHistory
+        | VrRow::RtPerEye => ("restart", Tone::Dim),
+        _ => ("now", Tone::Now),
+    }
+}
+
 fn show_vr(s: &State, page: usize) {
     let vr_rows = vr_rows_for(page);
     let at = s.menu.cursor[page].min(vr_rows.len().saturating_sub(1));
@@ -1942,11 +1946,7 @@ fn show_vr(s: &State, page: usize) {
             let txt = choices.get(cur).map(String::as_str).unwrap_or("");
             spans.push(span(value_at, txt.to_owned(), Tone::Value));
         }
-        let (when_txt, when_tone) = match item {
-            VrRow::Resolution | VrRow::ConsoleProfile | VrRow::RtHistoryFix | VrRow::RtReflHistory
-            | VrRow::ReconstructionFramework | VrRow::RtPerEye => ("restart", Tone::Dim),
-            _ => ("now", Tone::Now),
-        };
+        let (when_txt, when_tone) = vr_when(item);
         spans.push(span(WHEN_AT, when_txt, when_tone));
         rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
     }
@@ -2675,7 +2675,8 @@ mod tests {
             assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::RtPerEye)));
             assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::AfwNear | VrRow::AfwNearVeh)));
             vr::set_reconstruction_framework(0);
-            assert!(vr::osr_selected(), "switching back to AFW also requires a restart");
+            assert!(!vr::osr_selected());
+            assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::AfwNear)));
             return;
         }
         crate::settings::load(root.join("settings.ini"));
@@ -2708,9 +2709,15 @@ mod tests {
         let rows = vr_rows_for(VR_PAGE);
         assert!(rows.windows(2).any(|w| matches!(w, [VrRow::StereoMode, VrRow::ReconstructionFramework])));
         assert_eq!(vr_choices(s, VrRow::ReconstructionFramework), ["AFW", "OSR"]);
-        for action in [DOWN, CONFIRM, RIGHT, CONFIRM] { act_on(s, action); }
+        assert_eq!(vr_when(VrRow::ReconstructionFramework).0, "now");
+        assert_eq!(vr_when(VrRow::RtPerEye).0, "restart");
+        for action in [DOWN, CONFIRM, RIGHT] { act_on(s, action); }
+        assert!(!vr::osr_selected(), "browsing a choice must not switch reconstruction");
+        act_on(s, CONFIRM);
         assert_eq!(vr_current_idx(s, VrRow::ReconstructionFramework), 1);
-        assert!(!vr::osr_selected(), "the running worker must stay on the launch framework");
+        assert!(vr::osr_selected());
+        assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::AfwNear | VrRow::AfwNearVeh)));
+        assert!(!vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::CameraPrediction | VrRow::HybridFill)));
         let saved = std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap();
         assert!(saved.contains("reconstruction_framework = 1\n"));
         assert!(saved.contains("stereo_mode = 2\n"));

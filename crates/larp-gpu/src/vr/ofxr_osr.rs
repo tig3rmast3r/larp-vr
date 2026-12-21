@@ -97,6 +97,7 @@ pub(super) fn projection_near(stamped: f32) -> f32 {
 pub(super) struct Controller {
     entry: Option<Entry>,
     guides: [Option<DepthSnapshot>; 2],
+    detached_seq: Option<u64>,
     pending_reset: bool,
     state: Option<(u32, i32)>,
     // Distinct guides, repeated calls, skipped sequences, produced, warming, errors.
@@ -126,7 +127,23 @@ impl Controller {
         self.pending_reset = true;
     }
 
+    /// Once the display fence retires, release the guide leases while AFW
+    /// is active. Remember the DLL's last sequence across rapid toggles.
+    pub(super) fn detach(&mut self) {
+        if let Some(last) = self.guides[0].take() {
+            self.detached_seq = Some(last.seq);
+        }
+        self.guides[1] = None;
+        self.counts = [0; 6];
+        self.state = None;
+    }
+
     fn reset_for(&self, fresh: &DepthSnapshot) -> bool {
+        // A replay or a consecutive frame must not reuse a pre-switch
+        // result. A larger gap already restarts the DLL's history.
+        if let Some(seq) = self.detached_seq {
+            return fresh.reset || fresh.seq == seq || seq.checked_add(1) == Some(fresh.seq);
+        }
         let last = self.guides[0].as_ref().map(|g| g.seq);
         // The DLL starts a new epoch on any sequence gap. An additional
         // reset there would unnecessarily exclude the first valid guide.
@@ -152,6 +169,7 @@ impl Controller {
         }
         self.guides[1] = self.guides[0].take();
         self.guides[0] = Some(fresh.clone());
+        self.detached_seq = None;
         self.pending_reset = false;
         self.counts[0] += 1;
     }
@@ -349,5 +367,16 @@ mod tests {
         assert_eq!(controller.guides[0].as_ref().unwrap().seq, 5);
         assert_eq!(controller.counts[..3], [3, 2, 2]);
         assert!(!controller.reset_for(&guide(6)));
+
+        controller.detach();
+        controller.detach();
+        assert!(controller.guides.iter().all(Option::is_none));
+        assert!(controller.reset_for(&guide(5)));
+        assert!(controller.reset_for(&guide(6)));
+        assert!(!controller.reset_for(&guide(9)));
+        controller.retain_guide(&guide(5), &mut retired);
+        assert!(!controller.reset_for(&guide(5)));
+        assert!(!controller.reset_for(&guide(6)));
+        assert_eq!(controller.counts[..3], [1, 0, 0]);
     }
 }

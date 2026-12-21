@@ -20,7 +20,7 @@ Lucia tracking has been tested with simulated alternate skeletons. In-game confi
 
 ## AER reconstruction
 
-In the launcher's VR page, select **AER + Reconstruction** (mode 2) or **AER + Reconstruction + FrameGen** (mode 5). Immediately below, choose **AFW** or **OSR** under **Reconstruction Framework**. Older profiles use AFW until a different choice is saved. Changing the framework in F10 takes effect on the next launch.
+In the launcher's VR page, select **AER + Reconstruction** (mode 2) or **AER + Reconstruction + FrameGen** (mode 5). Immediately below, choose **AFW** or **OSR** under **Reconstruction Framework**. Older profiles use AFW until a different choice is saved. You can also switch in **F10 → VR → Reconstruction Framework** during play. Confirm the choice and close the menu. The display worker finishes the current submission and starts fresh reconstruction and interpolation histories. Allow a few real frames for warm-up. Your generator, multiplier and quality stay selected. The choice is saved for the next launch.
 
 OSR comes with this build. Keep `ofxr_osr.dll` and `RealVR.ini` beside `larp.exe`. No separate OFXR installation, OpenXR layer or PureDark provider is needed for OSR. The [OSR source and offline build instructions](vr-package/osr/src/README.md) are included. It receives the same HUD-free color, raw motion and depth as the AFW input. After two continuous alternating frames, check `vr.log` for `history=0x7` and `osr=true`. Gaps restart the history. During warm-up the worker displays real eyes.
 
