@@ -140,6 +140,9 @@ export component MainWindow inherits Window {
     // VR Settings
     in-out property <int> display-mode: 0;
     in-out property <int> stereo-mode: 5;
+    in-out property <int> reconstruction-framework: 0;
+    private property <bool> aer-reconstruction: root.stereo-mode == 2 || root.stereo-mode == 5;
+    private property <bool> aer-osr: root.aer-reconstruction && root.reconstruction-framework == 1;
     in-out property <int> dlss-fg-mult: 0; // 0=2x (fps_lock=1), 1=3x (fps_lock=2)
     in-out property <int> vfov: 80;
     in-out property <int> sharpness-pct: 40;
@@ -451,20 +454,32 @@ export component MainWindow inherits Window {
 
                         SettingRow {
                             title: "Stereo Projection Mode";
-                            subtitle: "AER + PureDark AFW + DLSS FG is recommended on NVIDIA RTX 40/50 GPUs.";
+                            subtitle: "AER alternates eyes. Choose a reconstruction framework below for either AER mode.";
                             ComboBox {
-                                width: 250px;
+                                width: 310px;
                                 model: [
                                     "Parallel (Depth 3D)",
                                     "Converged (Depth 3D)",
-                                    "AER + PureDark AFW",
+                                    "AER + Reconstruction",
                                     "Synced Stereo (Non-AER)",
                                     "Mono (2D VR)",
-                                    "AER + PureDark AFW + DLSS FG",
+                                    "AER + Reconstruction + FrameGen",
                                     "Kestrel Hybrid",
                                     "Kestrel Hybrid + DLSS FG"
                                 ];
                                 current-index <=> root.stereo-mode;
+                            }
+                        }
+
+                        if root.aer-reconstruction : SettingRow {
+                            title: "Reconstruction Framework";
+                            subtitle: root.aer-osr
+                                ? "OSR uses both eyes and motion vectors to reconstruct the missing view."
+                                : "AFW reconstructs the missing view with the PureDark plugin.";
+                            ComboBox {
+                                width: 310px;
+                                model: ["AFW", "OSR"];
+                                current-index <=> root.reconstruction-framework;
                             }
                         }
 
@@ -556,7 +571,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        SettingRow {
+                        if !root.aer-osr : SettingRow {
                             title: "Disable AFW Up Close (On Foot)";
                             subtitle: "Keeps real eye image inside this distance for close-up hands/weapons in PureDark AFW.";
                             ComboBox {
@@ -566,7 +581,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        SettingRow {
+                        if !root.aer-osr : SettingRow {
                             title: "Disable AFW in Vehicle (Cockpit & Mirrors)";
                             subtitle: "Independent 1.35 m real-eye bypass only while driving (keeps interior & mirrors stable without affecting on-foot).";
                             CheckBox {
@@ -575,7 +590,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        SettingRow {
+                        if !root.aer-osr : SettingRow {
                             title: "Mirror & Reflection Fix (Experimental)";
                             subtitle: "PureDark AFW & Kestrel Hybrid. Keeps mirrors, windshields, and reflections from jumping sideways in the reconstructed eye.";
                             ComboBox {

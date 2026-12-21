@@ -11,6 +11,7 @@ node_modules/
 *.part
 *.zip
 *.dll
+!vr-package/osr/ofxr_osr.dll
 *.exe
 *.pdb
 *.dmp

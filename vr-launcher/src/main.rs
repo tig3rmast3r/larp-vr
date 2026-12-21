@@ -34,6 +34,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
 
     ui.set_display_mode(cfg.display_mode);
     ui.set_stereo_mode(cfg.stereo_mode);
+    ui.set_reconstruction_framework(cfg.reconstruction_framework);
     ui.set_dlss_fg_mult(if cfg.fps_lock == 2 { 1 } else { 0 });
     ui.set_vfov(cfg.vfov);
     ui.set_sharpness_pct(cfg.sharpness_pct);
@@ -83,10 +84,16 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_ram_trim(cfg.ram_trim);
 }
 
+fn sync_reconstruction_framework(ui: &MainWindow, cfg: &mut LauncherConfig) {
+    cfg.sync_reconstruction_framework(ui.get_reconstruction_framework());
+    ui.set_reconstruction_framework(cfg.reconstruction_framework);
+}
+
 fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.game_dir = ui.get_game_dir().to_string();
     cfg.display_mode = ui.get_display_mode();
     cfg.stereo_mode = ui.get_stereo_mode();
+    sync_reconstruction_framework(ui, cfg);
     cfg.fps_lock = if ui.get_dlss_fg_mult() == 1 { 2 } else { 1 };
     cfg.vfov = ui.get_vfov();
     cfg.sharpness_pct = ui.get_sharpness_pct();
@@ -256,6 +263,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let mut c = cfg.lock().unwrap();
                 c.game_dir = path_str;
                 if valid {
+                    sync_reconstruction_framework(&ui, &mut c);
                     let _ = c.save();
                     ui.set_status_error(false);
                     ui.set_status_text("Game folder verified and saved.".into());

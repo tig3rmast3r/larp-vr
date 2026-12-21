@@ -24,6 +24,8 @@ pub use prediction::{camera_prediction,set_camera_prediction,observe_camera};
 mod comfort;
 pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
 mod pd;
+mod ofxr_osr;
+pub(crate) mod osr_fg;
 mod ahead;
 pub mod pose_export;
 pub(crate) mod cadence;
@@ -103,16 +105,21 @@ static CAM_FOV_DEG: AtomicU32 = AtomicU32::new(95);
 static HFOV_CLAMP_DEG: AtomicU32 = AtomicU32::new(0);
 /// Unused legacy atomic kept for API compatibility (Vertical FOV is controlled by `CAM_FOV_DEG`).
 static VFOV_CLAMP_DEG: AtomicU32 = AtomicU32::new(95);
-/// 0 = Parallel (Depth 3D / VIVR), 1 = Converged (Depth 3D), 2 = AER + AFW, 3 = Synced Stereo,
-/// 4 = Mono, 5 = AFW + DLSS FG (default), 6 = Hybrid, 7 = Hybrid + DLSS FG.
+/// 0 = Parallel (Depth 3D / VIVR), 1 = Converged (Depth 3D), 2 = AER + Reconstruction,
+/// 3 = Synced Stereo, 4 = Mono, 5 = AER + Reconstruction + FrameGen (default),
+/// 6 = Hybrid, 7 = Hybrid + DLSS FG.
 static STEREO_MODE: AtomicU32 = AtomicU32::new(AFW_FG_STEREO);
+// Both default to AFW for profiles saved before the framework selector existed.
+// Only startup may select resources for the running VR worker.
+static OSR_AT_LAUNCH: AtomicBool = AtomicBool::new(false);
+static OSR_NEXT_LAUNCH: AtomicBool = AtomicBool::new(false);
 /// OFXR / VR Frame Reprojection mode:
 ///   0 = Auto (Depth3D Game-MV FG, Synced DLSS-FG Optical Flow)
 ///   1 = DLSS-FG Optical Flow (OFA) — zero cross-eye MVs, pure per-eye RTX Optical Flow
 ///   2 = DLSS-FG (Game MVs) — Dual Per-Eye DLSS-FG using the title Motion Vectors
 ///   3 = Depth ASW (PureDark) — 3D depth-based translational ASW (FG off in True Stereo)
 ///   4 = ATW Only (Off) — pure OpenXR hardware rotational ATW (FG & ASW off in True Stereo)
-/// Legacy AFW settings (5/6) migrate to Auto. AER now selects AFW independently.
+/// Legacy AFW settings (5/6) migrate to Auto. AER selects reconstruction independently.
 static OFXR_MODE: AtomicU32 = AtomicU32::new(0);
 static AER_SWAP_EYES: AtomicBool = AtomicBool::new(false);
 static AER_EYE_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -977,8 +984,10 @@ pub fn active() -> bool {
 
             // Overlay any user-saved F10 -> VR menu settings from `%LOCALAPPDATA%\larp\vr_settings.ini`.
             load_saved_settings();
+            OSR_AT_LAUNCH.store(OSR_NEXT_LAUNCH.load(Ordering::Relaxed), Ordering::Relaxed);
 
             tracing::info!(
+                reconstruction_framework = if osr_selected() { "OSR" } else { "AFW" },
                 ipd_mm = ipd,
                 world_scale = scale,
                 cap,
@@ -1017,6 +1026,7 @@ pub fn save_settings() {
     let body = format!(
         "# LarpCity PCVR (larp-vr) saved menu settings\n\
          stereo_mode = {}\n\
+         reconstruction_framework = {}\n\
          ofxr_mode = {}\n\
          swap_aer_eyes = {}\n\
          hfov = {}\n\
@@ -1067,6 +1077,7 @@ pub fn save_settings() {
          hand_markers = {}\n\
          menu_screen_deg = {}\n",
         stereo_mode(),
+        reconstruction_framework(),
         OFXR_MODE.load(Ordering::Relaxed),
         u8::from(aer_swap_eyes()),
         hfov_clamp_deg(),
@@ -1139,6 +1150,10 @@ fn load_saved_settings() {
         let b = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
         match key {
             "stereo_mode" => if let Ok(n) = val.parse::<u32>() { set_stereo_mode(n); loaded += 1; },
+            "reconstruction_framework" => {
+                set_reconstruction_framework(val.parse::<u32>().unwrap_or_default());
+                loaded += 1;
+            }
             "ofxr_mode" => if let Ok(n) = val.parse::<u32>() { set_ofxr_mode(n); loaded += 1; },
             "swap_aer_eyes" => { set_aer_swap_eyes(b); loaded += 1; }
             "hfov" => { /* always kept on Auto (0) matching vertical FOV 1:1 */ }
@@ -1453,6 +1468,21 @@ pub fn set_vfov_clamp_deg(deg: u32) {
 pub fn stereo_mode() -> u32 {
     STEREO_MODE.load(Ordering::Relaxed)
 }
+
+/// Framework selected at startup. Only projections 2 and 5 use this preference.
+pub fn osr_selected() -> bool {
+    OSR_AT_LAUNCH.load(Ordering::Relaxed)
+}
+
+/// F10 edits the next launch without switching live GPU resources.
+pub fn reconstruction_framework() -> u32 {
+    u32::from(OSR_NEXT_LAUNCH.load(Ordering::Relaxed))
+}
+
+pub fn set_reconstruction_framework(framework: u32) {
+    OSR_NEXT_LAUNCH.store(framework == 1, Ordering::Relaxed);
+}
+
 // Snapshot both settings independently. Theater sizes are display IDs only.
 #[derive(Clone,Copy)]
 struct FrameModes { display: u32, stereo: u32 }
@@ -2223,6 +2253,10 @@ pub(crate) fn record_vr_copy(
         DXGI_FORMAT_D16_UNORM => DXGI_FORMAT_R16_TYPELESS,
         DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24G8_TYPELESS,
         DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DXGI_FORMAT_R32G8X24_TYPELESS,
+        // Luke requires a typed motion resource. CopyResource preserves the
+        // raw samples when assigning the same view format used by the title.
+        other if motion && osr_selected() && matches!(stereo_mode(), 2 | AFW_FG_STEREO) =>
+            stereo::motion_format(other).unwrap_or(other),
         other => other,
     };
     let pool = if motion { &VR_MOTION_RING } else { &VR_DEPTH_RING };
@@ -2928,7 +2962,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         if pd_fg_selected() {
             use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
             make_queue(D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0).inspect(|_| {
-                vr_log("vr: AFW FG high priority display queue");
+                vr_log(if osr_selected() { "vr: OSR FG high priority display queue" }
+                    else { "vr: AFW FG high priority display queue" });
             }).or_else(|_| make_queue(0))
         } else {
             make_queue(0)
@@ -3013,6 +3048,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut stick_latched = false;
     let mut last_game_pitch: Option<f32> = None;
     let mut gpu_inputs = Vec::<DepthSnapshot>::new();
+    // Framework selection is fixed for this process. Stereo modes can
+    // still change live, including entering/leaving post-stereo FG.
+    let osr = osr_selected();
+    let mut osr_controller = ofxr_osr::Controller::default();
     let mut post = crate::dlssfg::afw::Interpolator::default();
     let mut hybrid_state = None;
     let mut hybrid_fov=HybridFov::default();
@@ -3020,7 +3059,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut last_projection = stereo_mode();
     let mut hybrid_error = false;
     let mut post_frames = 0u64;
-    let mut ahead_enabled = parse_bool_env("LARP_VR_AFW_AHEAD", true);
+    let mut ahead_enabled = !osr && parse_bool_env("LARP_VR_AFW_AHEAD", true);
     // Dropped (and joined) before the session and its loader.
     let mut waiter = ahead_enabled.then(openxr::FrameWaiter::new).flatten();
     let prep_commands = ahead_enabled.then(|| ahead::command_pair(&device).ok()).flatten();
@@ -3671,7 +3710,14 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     windows::Win32::System::Threading::WaitForSingleObject(fence_event, 2000);
                 }
             }
-            if unsafe { fence.GetCompletedValue() } >= fence_val {
+            let completed = unsafe { fence.GetCompletedValue() };
+            if osr && (completed == u64::MAX || completed < fence_val) {
+                // Never recycle a source or rewrite the OSR descriptor table
+                // while the preceding display submission is still in flight.
+                vr_log(&format!("vr: OSR display fence {completed}/{fence_val}, stopping VR worker"));
+                break;
+            }
+            if completed >= fence_val {
                 gpu_inputs.clear();
             }
             mailbox.active_slot.store(u32::MAX, Ordering::Release);
@@ -3683,12 +3729,15 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         }
 
         let projection=modes.stereo;
+        let use_osr = osr && matches!(projection, 2 | AFW_FG_STEREO);
+        if use_osr { osr_controller.initialize(); }
         let hybrid=matches!(projection,HYBRID|HYBRID_FG);
         let post_selected=matches!(projection,AFW_FG_STEREO|HYBRID_FG);
         // If a PD guide is lost, do not expose the raw mismatched AER pair.
         // Use the same single-frame depth fallback as Hybrid for this tick.
         let guarded_stereo=hybrid || (matches!(projection,2|AFW_FG_STEREO) && afw_enabled());
         if projection!=last_projection && gpu_inputs.is_empty() {
+            osr_controller.invalidate();
             // Never pair frames across reconstruction methods; release all mode-specific
             // VRAM buffers (NGX DLSS-G features/outputs, Kestrel Hybrid textures, ahead
             // prepass, and stale queued snapshots) immediately after fence retirement.
@@ -4203,9 +4252,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 flags |= F_EDGE_GUIDE;
             }
             let afw = afw_old.as_ref().zip(depth_snap.as_ref());
+            if use_osr && (afw.is_none() || recovery != HybridPath::Pair) {
+                osr_controller.invalidate();
+            }
             if afw.is_some() {
                 flags |= stereo::F_AFW;
-                if hybrid_fill()!=0 { flags |= stereo::F_HYBRID; }
+                if !use_osr && hybrid_fill()!=0 { flags |= stereo::F_HYBRID; }
             }
             let has_depth_tex = depth_snap.as_ref().is_some_and(|d| d.depth.is_some());
             if color_r.is_some() {
@@ -4440,6 +4492,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let mut prediction_active=false;
             let mut hybrid_active = false;
             let mut pd_active = false;
+            let mut osr_active = false;
             let mut midpoint = false;
             // Position of a generated pair between the two real pairs (1/2 at 2x; 1/3, 2/3 at 3x).
             let mut midpoint_t = 0.5f32;
@@ -4522,7 +4575,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     let current = if asw_stale == 0 { r } else { left };
                     let early = prepared.take();
                     debug_assert!(early.as_ref().is_none_or(|p| Some(p.ids) == selected_ids));
-                    reconstructed = if let Some(pair) = &early {
+                    reconstructed = if use_osr {
+                        osr_controller.render(&device, &vr_queue, &mailbox.copy_fence, copy_val, current,
+                            fresh, &c, dt_game_ms as f32, &mut gpu_inputs)
+                    } else if let Some(pair) = &early {
                         ahead_counts[2] += 1;
                         Some(pair.other.clone())
                     } else {
@@ -4531,7 +4587,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     if let Some(other) = &reconstructed {
                         if asw_stale == 0 { left = other; } else { right = Some(other); }
                         if post_selected {
-                            generated = if let Some(pair) = early {
+                            generated = if use_osr {
+                                osr_fg::interpolate(&mut post, &list, fresh, old, &c, [left, right.unwrap()])
+                            } else if let Some(pair) = early {
                                 ahead_counts[3] += u32::from(pair.generated.is_some());
                                 pair.generated
                             } else {
@@ -4547,10 +4605,15 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         // Keep F_AFW to bypass the one-depth translation pass.
                         // No stale eye remains, so neither eye runs native gather.
                         c.asw_stale_eye = 2;
-                        pd_active = true;
+                        pd_active = !use_osr;
+                        osr_active = use_osr;
+                    } else if use_osr {
+                        // Warm-up/errors display real eyes. Never run native
+                        // gather or fall through to the AFW plugin for OSR.
+                        c.asw_stale_eye = 2;
                     }
                 }
-                if post_selected && !pd_active && !hybrid_active {
+                if post_selected && !pd_active && !osr_active && !hybrid_active {
                     if !hybrid && use_aer && recovery == HybridPath::Shared {
                         post.guide_gap();
                     } else {
@@ -4574,7 +4637,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 // interpolate trails back onto that endpoint's foreground.
                 // Never overwrite DLSS-FG midpoints on the 1.35 m vehicle cockpit — keep
                 // DLSS-FG active in vehicles and only apply the raw-eye overlay on foot.
-                let distance = if !in_vehicle() && afw_near() != 0 { pd::bypass_distance() } else { 0.0 };
+                let distance = if !use_osr && !in_vehicle() && afw_near() != 0 { pd::bypass_distance() } else { 0.0 };
                 let real_eyes = if pd_active && distance > 0.0 {
                     color_r.as_ref().map(|r| [&color, r])
                 } else { None };
@@ -4596,7 +4659,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     c,
                     // The generated and real pair have the same source ID.
                     // A zero ID bypasses the cache and cannot match the next real pair.
-                    if midpoint { 0 } else { copy_val },
+                    if midpoint || (use_osr && !osr_active) { 0 } else { copy_val },
                     depth_seq,
                 )?;
                 if let Some((ref q_tex, q_fmt)) = kerosene_upload
@@ -4614,6 +4677,17 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
 
             match rec {
                 Err(e) => {
+                    // The DLL may already have submitted its own list. Retire
+                    // its guide leases even when recording the final blit fails.
+                    if use_osr && osr_controller.has_inputs() {
+                        if let Err(e) = unsafe { vr_queue.Signal(&fence, fence_val + 1) } {
+                            vr_log(&format!("vr: OSR recovery fence failed: {e}"));
+                            break;
+                        }
+                        fence_val += 1;
+                        osr_controller.invalidate();
+                        if post_selected { post.interrupt(); }
+                    }
                     vr_log(&format!("vr: stereo record failed: {e}"));
                     tracing::warn!(error = %e, "vr: stereo record failed");
                 }
@@ -4621,7 +4695,6 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 if cache_hit {
                     warp_cache_hits += 1;
                 }
-                fence_val += 1;
                 unsafe {
                     // Only wait on `copy_fence` if this frame wasn't already completed (startup frame);
                     // normally `copy_val <= copy_done`, so `vr_queue` executes with ZERO stall!
@@ -4630,10 +4703,15 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     }
                     if let Ok(cmd_list) = list.cast() {
                         vr_queue.ExecuteCommandLists(&[Some(cmd_list)]);
-                        let _ = vr_queue.Signal(&fence, fence_val);
                     }
+                    // Never publish a fence value that the queue failed to signal.
+                    if let Err(e) = vr_queue.Signal(&fence, fence_val + 1) {
+                        vr_log(&format!("vr: display fence failed: {e}"));
+                        break;
+                    }
+                    fence_val += 1;
                 }
-                let pinned = if projection == AFW_FG_STEREO && pd_active { selected_ids } else { None };
+                let pinned = if projection == AFW_FG_STEREO && (pd_active || osr_active) { selected_ids } else { None };
                 continuity.observe(pinned, frame.predicted_display_time);
                 stereo_holds += u32::from(held_stereo);
                 // Each in-between pair of a 3x set counts as its own image.
@@ -4692,15 +4770,19 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         lock_label()
                     ));
                     if guarded_stereo {
-                        let path=if hybrid {"Hybrid"}else{"AFW"};
+                        let path=if hybrid {"Hybrid"}else if use_osr {"OSR"}else{"AFW"};
                         vr_log(&format!("vr: {path} recovery last 300 submits: current depth only={}, shared view={}",recovery_counts[0],recovery_counts[1]));
                     }
                     recovery_counts=[0;2];
+                    if use_osr { osr_controller.report(); }
                     if post_selected {
                         let resets = post.take_resets();
                         vr_log(&format!("vr: FG history restarts [start, sequence, eye, spacing, FOV, timeout]={resets:?}, IPD={:.1}mm filtered_samples={}",ipd_mm(),eye_spacing.suppressed));
-                        vr_log(&format!("vr: AFW FG last 300 submits: early copies deferred={deferred}, real repeats={repeated_real}, stereo holds={stereo_holds}"));
-                        if projection == AFW_FG_STEREO {
+                        let path = if use_osr { "OSR" } else { "AFW" };
+                        vr_log(&format!("vr: {path} FG last 300 submits: early copies deferred={deferred}, real repeats={repeated_real}, stereo holds={stereo_holds}"));
+                        if use_osr {
+                            vr_log(&format!("vr: OSR missing guides [current, previous, sequence, vectors, view]={misses:?}"));
+                        } else if projection == AFW_FG_STEREO {
                             vr_log(&format!("vr: AFW ahead [prepared, ready at acquire, consumed, midpoints]={ahead_counts:?}"));
                             vr_log(&format!("vr: queued without CPU fence wait={chained}, superseded or invalid={discarded}"));
                             chained = 0;
@@ -4743,11 +4825,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         |f| format!("{}/{}MB(sys={},tgt={})", f.used >> 20, f.budget >> 20, f.system >> 20, f.target() >> 20),
                     );
                     vr_log(&format!(
-                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, head={}, stereo={}, ofxr={}, afw={}, pd_afw={pd_active}, hybrid={hybrid_active}, prediction={prediction_active}, post_fg_selected={post_selected}, midpoints={post_frames}, post_fps={shown:.1}, fg={fg_each} [gen={fg_gen}/real={fg_real}], vram={vram_str}, cheeky={}%, vrs={}, et={}[{:.2},{:.2}], depth={}, aer={}, copied={copied}, skipped={skipped}, cache_hits={warp_cache_hits}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={}, display={display_id}, tangents=[{tw:.4},{th:.4}])",
+                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, head={}, stereo={}, ofxr={}, afw={}, pd_afw={pd_active}, osr={osr_active}, hybrid={hybrid_active}, prediction={prediction_active}, post_fg_selected={post_selected}, midpoints={post_frames}, post_fps={shown:.1}, fg={fg_each} [gen={fg_gen}/real={fg_real}], vram={vram_str}, cheeky={}%, vrs={}, et={}[{:.2},{:.2}], depth={}, aer={}, copied={copied}, skipped={skipped}, cache_hits={warp_cache_hits}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={}, display={display_id}, tangents=[{tw:.4},{th:.4}])",
                         vfov.to_degrees(),
                         head_on,
                         stereo_mode(),
-                        ofxr_mode(), afw.is_some(),
+                        ofxr_mode(), afw.is_some() && !use_osr,
                         foveated_dlss_pct(),
                         vrs_mode(),
                         u8::from(et),
@@ -4783,11 +4865,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     }
 
     meter.publish(elapsed_ms(), None);
+    HEAD_LIVE.store(false, Ordering::Release);
     // NGX feature destruction must follow the last recorded evaluation.
-    if post.has_resources() && fence_val != 0 && unsafe { fence.GetCompletedValue() } < fence_val {
+    if (post.has_resources() || osr_controller.has_inputs()) && fence_val != 0 && unsafe { fence.GetCompletedValue() } < fence_val {
         unsafe { let _ = fence.SetEventOnCompletion(fence_val, Default::default()); }
     }
-    HEAD_LIVE.store(false, Ordering::Release);
 }
 
 #[cfg(test)]

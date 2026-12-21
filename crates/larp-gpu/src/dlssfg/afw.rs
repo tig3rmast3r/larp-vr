@@ -14,6 +14,14 @@ pub(crate) fn status() -> &'static str {
             _=>"DLSS FG waiting for Hybrid",
         };
     }
+    if crate::vr::osr_selected() && crate::vr::stereo_mode() == 5 {
+        return match STATE.load(Relaxed) {
+            1 if EACH.load(Relaxed) >= 2 => "DLSS FG 3x after OSR",
+            1 => "DLSS FG 2x after OSR",
+            2 => "DLSS FG unavailable (OSR only)",
+            _ => "DLSS FG waiting for OSR",
+        };
+    }
     match STATE.load(Relaxed) {
         1 if EACH.load(Relaxed) >= 2 => "DLSS FG 3x after AFW",
         1 => "DLSS FG 2x after AFW",
@@ -36,7 +44,7 @@ pub(crate) fn running() -> bool {
     state != 2 && recent(crate::vr::elapsed_ms(), LAST_GENERATED.load(Relaxed))
 }
 
-/// In-between pairs wanted per real pair: two (3x) for PureDark AFW and Kestrel Hybrid under the
+/// In-between pairs wanted per real pair: two (3x) for AFW, OSR and Hybrid under the
 /// 1/3 FPS lock, so a real pair and its generated ones fill exactly three refreshes at any rate
 /// (24 fps @ 72 Hz, 30 @ 90, 40 @ 120); one (2x) otherwise.
 pub(crate) fn wanted_each() -> u32 {
@@ -58,6 +66,7 @@ pub(crate) struct Pair<'a> {
 
 #[derive(Default)]
 pub(crate) struct Interpolator {
+    pub(crate) osr_guides: Option<Result<crate::vr::osr_fg::Guides, String>>,
     features: [Option<NgxDlssFeature>; 2],
     /// `output[k][eye]`: the k-th in-between picture of the current real pair.
     output: [[Option<ID3D12Resource>; 2]; 2],
@@ -84,7 +93,24 @@ impl Interpolator {
     }
 
     pub fn has_resources(&self) -> bool {
-        self.failed || self.features[0].is_some()
+        self.failed || self.features[0].is_some() || self.osr_guides.is_some()
+    }
+
+    // On repeated refreshes serve the next 3x output without re-recording guides.
+    pub(crate) fn osr_refresh(&mut self, seq: u64) -> Option<Option<[ID3D12Resource; 2]>> {
+        if self.failed {
+            return Some(None);
+        }
+        self.last.as_ref().is_some_and(|v| v.0 == seq).then(|| self.take_next())
+    }
+
+    pub(crate) fn osr_unavailable(&mut self, reason: &str) {
+        let report = STATE.load(Relaxed) != 2;
+        self.interrupt();
+        STATE.store(2, Relaxed);
+        if report {
+            crate::vr::vr_log(&format!("vr: DLSS FG unavailable after OSR ({reason}), displaying OSR pairs"));
+        }
     }
     // No evaluation on a missing guide. The next call still validates sequence,
     // alternating eye, spacing, FOV and time before using either eye's history.
@@ -139,7 +165,7 @@ impl Interpolator {
                 if result.is_some() && STATE.swap(1, Relaxed) != 1 {
                     crate::vr::vr_log(&format!(
                         "vr: post-{} DLSS FG {}x active (NGX max {} generated){}",
-                        if crate::vr::hybrid_selected() { "Hybrid" } else { "AFW" },
+                        if crate::vr::hybrid_selected() { "Hybrid" } else if crate::vr::osr_selected() { "OSR" } else { "AFW" },
                         self.each + 1,
                         self.most,
                         if crate::vr::hybrid_selected() { "" } else { " (independent left/right optical flow)" },

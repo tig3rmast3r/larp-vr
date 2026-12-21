@@ -16,6 +16,7 @@ pub struct LauncherConfig {
     // vr_settings.ini
     pub display_mode: i32,      // 0=VR (Head Tracked), 1..=4=3D Screen (Small/Med/Large/IMAX)
     pub stereo_mode: i32,       // 0..=7
+    pub reconstruction_framework: i32, // 0=AFW, 1=OSR
     pub fps_lock: i32,          // 0=Off, 1=1/2, 2=1/3
     pub vfov: i32,              // 70..=110
     pub sharpness_pct: i32,     // 0..=100 (saved as 0.00..=1.00)
@@ -69,6 +70,7 @@ impl Default for LauncherConfig {
             installed_version: String::new(),
             display_mode: 0,
             stereo_mode: 5,
+            reconstruction_framework: 0,
             fps_lock: 1,
             vfov: 80,
             sharpness_pct: 40,
@@ -366,7 +368,24 @@ const PS5_PRO_VR_PRESET: &[(&str, &str)] = &[
     ("directional_screen_space_shadow_quality", "0"),
 ];
 
+fn reconstruction_from(vr: &HashMap<String, String>, previous: i32) -> i32 {
+    vr.get("reconstruction_framework")
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|&v| matches!(v, 0 | 1))
+        .unwrap_or(previous)
+}
+
 impl LauncherConfig {
+    /// The launcher may stay open while F10 saves a change for the next run.
+    pub fn sync_reconstruction_framework(&mut self, selected: i32) {
+        self.reconstruction_framework = if selected == self.reconstruction_framework {
+            let vr = parse_ini_map(&local_app_data_larp().join("vr_settings.ini"));
+            reconstruction_from(&vr, selected)
+        } else {
+            i32::from(selected == 1)
+        };
+    }
+
     pub fn load() -> Self {
         let mut cfg = Self::default();
         let app_dir = local_app_data_larp();
@@ -413,6 +432,7 @@ impl LauncherConfig {
         };
         cfg.display_mode = get_i32(&vr, "display_mode", cfg.display_mode).clamp(0, 4);
         cfg.stereo_mode = get_i32(&vr, "stereo_mode", cfg.stereo_mode).clamp(0, 7);
+        cfg.reconstruction_framework = reconstruction_from(&vr, cfg.reconstruction_framework);
         cfg.fps_lock = get_i32(&vr, "fps_lock", cfg.fps_lock).clamp(0, 2);
         cfg.vfov = get_i32(&vr, "vfov", cfg.vfov).clamp(60, 120);
         cfg.sharpness_pct = (get_f32(&vr, "sharpness", cfg.sharpness_pct as f32 / 100.0) * 100.0)
@@ -565,6 +585,7 @@ impl LauncherConfig {
             &[
                 ("display_mode", self.display_mode.clamp(0, 4).to_string()),
                 ("stereo_mode", self.stereo_mode.to_string()),
+                ("reconstruction_framework", self.reconstruction_framework.to_string()),
                 ("fps_lock", self.fps_lock.to_string()),
                 ("vfov", self.vfov.to_string()),
                 ("sharpness", format!("{:.2}", self.sharpness_pct as f32 / 100.0)),
@@ -740,6 +761,22 @@ impl LauncherConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_aer_profiles_keep_afw_until_osr_is_selected() {
+        for mode in ["2", "5"] {
+            let mut vr = HashMap::from([("stereo_mode".to_owned(), mode.to_owned())]);
+            assert_eq!(reconstruction_from(&vr, 0), 0);
+            // A missing file on relaunch must not silently override an OSR selection.
+            assert_eq!(reconstruction_from(&vr, 1), 1);
+            for (value, expected) in [("1", 1), ("0", 0), ("2", 0), ("-1", 0), ("bad", 0)] {
+                vr.insert("reconstruction_framework".into(), value.into());
+                assert_eq!(reconstruction_from(&vr, 0), expected);
+            }
+            vr.insert("reconstruction_framework".into(), "0".into());
+            assert_eq!(reconstruction_from(&vr, 1), 0);
+        }
+    }
 
     #[test]
     fn headset_resolution_survives_flat_launch_and_respects_f10_changes() {

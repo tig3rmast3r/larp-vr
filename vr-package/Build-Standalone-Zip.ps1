@@ -13,6 +13,10 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 # Core executable, launcher & optional drop-in installer scripts
 Copy-Item (Join-Path $repo "target\release\larp.exe") $stage -Force
+# OSR is a local component. Both files live beside the host executable.
+foreach ($file in @("ofxr_osr.dll", "RealVR.ini")) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "osr\$file") -Destination $stage
+}
 # A locally staged x64 loader supports runtimes outside the usual install paths.
 $loader = Join-Path $repo "target\release\openxr_loader.dll"
 if (Test-Path -LiteralPath $loader -PathType Leaf) {
