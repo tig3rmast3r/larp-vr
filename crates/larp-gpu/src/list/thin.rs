@@ -70,6 +70,11 @@ const MOST_THREADS: usize = 32;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        // Per-eye RT reads the camera on the thread recording the dispatch.
+        // Enforce this here too for direct starts and inherited environment settings.
+        if crate::xr::enabled_at_launch() {
+            return false;
+        }
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
         // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.

@@ -29,6 +29,7 @@ use crate::shadow::UploadUnavailable;
 use crate::tablefill::Described;
 
 mod water;
+mod reflection_tables;
 
 /// A missing copy may have a defined fallback. A refused upload must
 /// instead drop the bind so the next draw can retry it.
@@ -6665,7 +6666,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                self.table_lists(list, t, plan, compute, list_ctx, &mut made)
+                self.table_lists(list, p, t, plan, compute, list_ctx, &mut made)
             } else {
                 #[cfg(feature = "diagnostics")]
                 if !plan.table_used.is_empty() {
@@ -7786,6 +7787,40 @@ impl State {
         stores
     }
 
+    fn stereo_gi(&mut self, list: &HostList, p: &HostPipeline, groups: [u32; 3]) -> bool {
+        let [stage] = p.stages.as_slice() else { return false };
+        if stage.shader.hash != "34fb51b8a0312e82" || !crate::xr::enabled() {
+            return false;
+        }
+        // The private shader is built against the bundled GI replacement's
+        // promoted bindings. Only replace the dispatch on that root layout.
+        // Words 0..3 select private resources, word 7 keeps the SRV shifts.
+        let Some((param, 8..)) = stage.user_data else { return false };
+        let translated = stage.translated();
+        let abi = &translated.host;
+        if !translated.replaced || self.heaps[0] == 0
+            || abi.promoted_cbvs.len() != 4
+            || abi.promoted_srvs.len() != 3
+            || abi.promoted_table_srvs.len() != 20
+            || abi.promoted_table_uavs.len() != 11
+            || !abi.user_data.iter().any(|u| {
+                u.index == 7 && u.root == RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS)
+            })
+        {
+            return false;
+        }
+        let heap = crate::descriptor::heap(self.heaps[0] as This);
+        let Some(host) = heap.host() else { return false };
+        let key = std::ptr::from_ref(heap) as usize;
+        if !crate::xr::gi::dispatch(list, p, host, param, groups, || self.single(key, host)) {
+            return false;
+        }
+        // The private PSO used four words of this parameter. Force a full
+        // upload the next time the title uses it, just as for group_base.
+        self.sent.forget(true, param);
+        true
+    }
+
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
@@ -7861,6 +7896,7 @@ impl State {
         });
         list.bump_indirect_epoch();
         match p.group_base {
+            None if self.stereo_gi(list, p, [x, y, z]) => {}
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -10226,6 +10262,7 @@ impl State {
     fn table_lists(
         &mut self,
         list: &HostList,
+        pipeline: &HostPipeline,
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
@@ -10237,7 +10274,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
         let handle = self.with_table_scratch(|state, scratch| {
-            state.stage_lists(list, t, plan, compute, list_ctx, made, scratch)
+            state.stage_lists(list, pipeline, t, plan, compute, list_ctx, made, scratch)
         });
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -10278,6 +10315,7 @@ impl State {
     fn stage_lists(
         &mut self,
         list: &HostList,
+        pipeline: &HostPipeline,
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
@@ -10588,6 +10626,17 @@ impl State {
                     }
                 }
             }
+        }
+        // The two indirect resolves can select a private copy of t252 on
+        // the GPU. Fall through to the normal lists if recording fails.
+        if compute
+            && let [stage] = pipeline.stages.as_slice()
+            && stage.lean
+            && let Some(kind) = crate::xr::reflections::Kind::of(&stage.shader.hash)
+            && crate::xr::enabled()
+            && let Some(view) = self.reflection_tables(kind, list, pipeline, host, heap_key, starts, words, made)
+        {
+            return Some(view);
         }
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();

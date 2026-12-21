@@ -1,11 +1,39 @@
-//! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
-//! `src/texheap.rs`. Only a Windows target has D3D12.
+//! Builds the D3D12 helpers and the optional VR history pipelines for Windows.
+
+#[path = "../../shaders/dxc.rs"]
+mod compiler;
+
+fn vr_history_shaders() {
+    let compiler = compiler::dxc();
+    let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let reflection = "src/xr/reflections/snapshot.hlsl";
+    let gi = "src/xr/gi/stereo_gi.hlsl";
+    println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-changed=../../shaders/dxc.rs");
+    println!("cargo:rerun-if-changed={reflection}");
+    println!("cargo:rerun-if-changed={gi}");
+    for (source, name, define) in [
+        (gi, "stereo_gi.dxil", None),
+        (reflection, "reflection-p35-opaque.dxil", Some("REFLECTION_ALPHA=0")),
+        (reflection, "reflection-p35-alpha.dxil", Some("REFLECTION_ALPHA=1")),
+    ] {
+        let mut command = std::process::Command::new(&compiler);
+        command.args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+        if let Some(value) = define {
+            command.args(["-D", value]);
+        }
+        let result = command.arg(source).arg("-Fo").arg(output.join(name))
+            .output().unwrap_or_else(|e| panic!("cannot start {} for {source}: {e}", compiler.display()));
+        assert!(result.status.success(), "{name}: {}", String::from_utf8_lossy(&result.stderr));
+    }
+}
 
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    vr_history_shaders();
     println!("cargo:rerun-if-changed=src/vr/pd.cpp");
     println!("cargo:rerun-if-changed=src/vr/pd_list.inl");
     println!("cargo:rerun-if-changed=src/vr/pd_prepare.inl");

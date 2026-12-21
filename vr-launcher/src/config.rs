@@ -32,6 +32,7 @@ pub struct LauncherConfig {
     pub dlss_nr_mode: i32,      // 0=Off, 1=Subtle, 2=Balanced, 3=Strong
     pub dlss_nr_style: i32,     // 0=A, 1=B, 2=C
     pub rt_mode: i32,           // 0=Full, 1=VR Clean, 2=GI Only, 3=Off
+    pub rt_per_eye: bool,
     pub console_profile: i32,   // 0=Xbox Series X, 1=Xbox Series S, 2=PS5 Pro (VR-Tuned)
     pub perf_overlay: i32,      // 0=Off, 1=Small, 2=Full
     pub ipd_mm: f32,
@@ -86,6 +87,7 @@ impl Default for LauncherConfig {
             dlss_nr_mode: 0,
             dlss_nr_style: 2,
             rt_mode: 1,
+            rt_per_eye: true,
             console_profile: 0,
             perf_overlay: 1,
             ipd_mm: 63.0,
@@ -375,14 +377,35 @@ fn reconstruction_from(vr: &HashMap<String, String>, previous: i32) -> i32 {
         .unwrap_or(previous)
 }
 
+fn rt_per_eye_from(vr: &HashMap<String, String>, previous: bool) -> bool {
+    match vr.get("rt_per_eye").map(String::as_str) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => previous,
+    }
+}
+
 impl LauncherConfig {
     /// The launcher may stay open while F10 saves a change for the next run.
-    pub fn sync_reconstruction_framework(&mut self, selected: i32) {
+    pub fn sync_vr_preferences(&mut self, stereo: i32, selected: i32, rt_per_eye: bool) {
+        let vr = parse_ini_map(&local_app_data_larp().join("vr_settings.ini"));
+        self.stereo_mode = if stereo == self.stereo_mode {
+            vr.get("stereo_mode")
+                .and_then(|v| v.parse::<i32>().ok())
+                .filter(|v| (0..=7).contains(v))
+                .unwrap_or(stereo)
+        } else {
+            stereo.clamp(0, 7)
+        };
         self.reconstruction_framework = if selected == self.reconstruction_framework {
-            let vr = parse_ini_map(&local_app_data_larp().join("vr_settings.ini"));
             reconstruction_from(&vr, selected)
         } else {
             i32::from(selected == 1)
+        };
+        self.rt_per_eye = if rt_per_eye == self.rt_per_eye {
+            rt_per_eye_from(&vr, rt_per_eye)
+        } else {
+            rt_per_eye
         };
     }
 
@@ -455,6 +478,7 @@ impl LauncherConfig {
         cfg.dlss_nr_mode = get_i32(&vr, "dlss_nr_mode", cfg.dlss_nr_mode).clamp(0, 3);
         cfg.dlss_nr_style = get_i32(&vr, "dlss_nr_style", cfg.dlss_nr_style).clamp(0, 2);
         cfg.rt_mode = get_i32(&vr, "rt_mode", cfg.rt_mode).clamp(0, 3);
+        cfg.rt_per_eye = rt_per_eye_from(&vr, cfg.rt_per_eye);
         cfg.console_profile = get_i32(&vr, "console_profile", cfg.console_profile).clamp(0, 2);
         cfg.perf_overlay = get_i32(&vr, "perf_overlay", cfg.perf_overlay).clamp(0, 2);
         cfg.ipd_mm = get_f32(&vr, "ipd_mm", cfg.ipd_mm).clamp(50.0, 78.0);
@@ -608,6 +632,7 @@ impl LauncherConfig {
                 ("dlss_nr_mode", self.dlss_nr_mode.to_string()),
                 ("dlss_nr_style", self.dlss_nr_style.to_string()),
                 ("rt_mode", self.rt_mode.to_string()),
+                ("rt_per_eye", i32::from(self.rt_per_eye).to_string()),
                 ("console_profile", self.console_profile.to_string()),
                 ("perf_overlay", self.perf_overlay.to_string()),
                 ("ipd_mm", format!("{:.1}", self.ipd_mm)),
@@ -761,6 +786,57 @@ impl LauncherConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_per_eye_roundtrip_keeps_deferred_preference_and_reads_f10_changes() {
+        // Isolate both settings roots and the per-process environment.
+        const CHILD: &str = "LARP_TEST_RT_PREFERENCES";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir().join(format!("larp-vr-prefs-{}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, &root)
+                .env("LOCALAPPDATA", &root)
+                .env("LARP_DATA_DIR", root.join("data"))
+                .output().unwrap();
+            fs::remove_dir_all(&root).unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        assert_eq!(local_app_data_larp(), root.join("larp"));
+        assert_eq!(data_dir(), root.join("data"));
+        let path = local_app_data_larp().join("vr_settings.ini");
+        update_ini_preserving(&path, None, &[("stereo_mode", "3".into())]).unwrap();
+        let mut cfg = LauncherConfig::load();
+        cfg.install_dir = root;
+        cfg.game_dir.clear();
+        assert!(cfg.rt_per_eye);
+        cfg.defer_lists = 2;
+        for enabled in [false, true] {
+            cfg.sync_vr_preferences(3, 0, enabled);
+            cfg.save_for_mode(true).unwrap();
+            let saved = LauncherConfig::load();
+            assert_eq!(saved.rt_per_eye, enabled);
+            assert_eq!(parse_ini_map(&path)["rt_per_eye"], i32::from(enabled).to_string());
+            assert_eq!(saved.defer_lists, 2);
+        }
+        update_ini_preserving(&path, None, &[("rt_per_eye", "0".into()), ("stereo_mode", "2".into())]).unwrap();
+        cfg.sync_vr_preferences(3, 1, true);
+        assert_eq!(cfg.stereo_mode, 2);
+        assert!(!cfg.rt_per_eye);
+        assert_eq!(cfg.reconstruction_framework, 1);
+        cfg.sync_vr_preferences(5, 1, false);
+        assert_eq!(cfg.stereo_mode, 5);
+        cfg.save_for_mode(false).unwrap();
+        let flat = LauncherConfig::load();
+        assert!(!flat.rt_per_eye);
+        assert_eq!(flat.defer_lists, 2);
+    }
 
     #[test]
     fn existing_aer_profiles_keep_afw_until_osr_is_selected() {

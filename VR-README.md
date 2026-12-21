@@ -25,6 +25,13 @@ In the launcher's VR page, select **AER + Reconstruction** (mode 2) or **AER + R
 OSR comes with this build. Keep `ofxr_osr.dll` and `RealVR.ini` beside `larp.exe`. No separate OFXR installation, OpenXR layer or PureDark provider is needed for OSR. The [OSR source and offline build instructions](vr-package/osr/src/README.md) are included. It receives the same HUD-free color, raw motion and depth as the AFW input. After two continuous alternating frames, check `vr.log` for `history=0x7` and `osr=true`. Gaps restart the history. During warm-up the worker displays real eyes.
 
 Mode 5 runs the per-eye DLSS generator after reconstruction. Optical flow supplies temporal motion. The OSR output contains color only, so the generator uses the last real depth of each eye. Depth for the reconstructed eye can lag by one real frame. Check for `post-OSR DLSS FG` in the VR log. The headset HUD is composited afterwards.
+## Per-eye ray tracing history
+
+**Graphics & Advanced → FIX RT GI and Reflection flickering** is on by default for Synced Stereo and both AER modes, with AFW or OSR. It keeps separate GI and reflection histories for the two eyes. In Synced Stereo the right eye traces its own screen probes while the two passes can still share world-space caches.
+
+The launcher and **F10 → VR Adv** save the same `rt_per_eye` preference in `vr_settings.ini`. The game reads it on startup, including launches through `Launch-VR.cmd`. Restart after changing the fix or switching into a supported projection from another mode. While the fix is selected the launcher hides **Deferred Command Lists** and the game disables deferred recording automatically. Turning the fix off restores the launcher's saved choice and exposes the original RT history controls in F10.
+
+This mode keeps the original accumulation lengths and bypasses the reflection history length override at startup. It requires the bundled temporal GI replacement and its descriptor tables. Incompatible input layouts fall back to the original pass. Set `RUST_LOG=warn,larp_gpu::xr=info` to check the GI and reflection history messages. A startup message alone does not confirm that the histories were used.
 
 ## Quick Start (Standalone — Only the Game Files Needed)
 

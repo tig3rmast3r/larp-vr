@@ -449,6 +449,8 @@ static WAIT_LAST_MS: AtomicU64 = AtomicU64::new(0);
 /// `0` = Off (game default), `1` = Reflections only (GI history kept), `2` = Reflections + GI
 /// (GI history reset every frame: stops GI ghosting but makes RT shadows grainy).
 static RT_HISTORY_FIX: AtomicU32 = AtomicU32::new(1);
+/// Saved preference. Changing the command list path or title patches requires a restart.
+static RT_PER_EYE: AtomicBool = AtomicBool::new(true);
 /// RT reflection denoiser history length in frames when the fix is on (`0` = game default,
 /// `1` = no accumulation + camera cut). Shorter = less cross-eye ghosting, more noise.
 static RT_REFL_HISTORY: AtomicU32 = AtomicU32::new(4);
@@ -590,6 +592,14 @@ fn f16_bits(v: f32) -> u32 {
 
 fn pack_f16x2(a: f32, b: f32) -> u32 {
     f16_bits(a) | (f16_bits(b) << 16)
+}
+
+pub fn rt_per_eye() -> bool {
+    RT_PER_EYE.load(Ordering::Relaxed)
+}
+
+pub fn set_rt_per_eye(on: bool) {
+    RT_PER_EYE.store(on, Ordering::Relaxed);
 }
 
 pub fn rt_history_fix() -> u32 {
@@ -985,6 +995,7 @@ pub fn active() -> bool {
             // Overlay any user-saved F10 -> VR menu settings from `%LOCALAPPDATA%\larp\vr_settings.ini`.
             load_saved_settings();
             OSR_AT_LAUNCH.store(OSR_NEXT_LAUNCH.load(Ordering::Relaxed), Ordering::Relaxed);
+            crate::xr::configure_at_launch();
 
             tracing::info!(
                 reconstruction_framework = if osr_selected() { "OSR" } else { "AFW" },
@@ -1071,6 +1082,7 @@ pub fn save_settings() {
          wrist_pitch_deg = {}\n\
          skeletal_ik = {}\n\
          fps_lock = {}\n\
+         rt_per_eye = {}\n\
          rt_history_fix = {}\n\
          rt_refl_history = {}\n\
          aim_eye = {}\n\
@@ -1122,6 +1134,7 @@ pub fn save_settings() {
         wrist_pitch_deg(),
         tracked_hands(),
         fps_lock_mode(),
+        u8::from(rt_per_eye()),
         rt_history_fix(),
         rt_refl_history(),
         aim_eye(),
@@ -1215,6 +1228,7 @@ fn load_saved_settings() {
                 set_fps_lock_mode(n);
                 loaded += 1;
             },
+            "rt_per_eye" if matches!(val, "0" | "1") => { set_rt_per_eye(b); loaded += 1; }
             "rt_history_fix" => if let Ok(n) = val.parse::<u32>() {
                 set_rt_history_fix(n);
                 loaded += 1;
@@ -1616,7 +1630,15 @@ pub fn ofxr_allow_asw() -> bool {
     ofxr_mode() != 4
 }
 pub fn set_stereo_mode(mode: u32) {
-    STEREO_MODE.store(mode.min(HYBRID_FG), Ordering::Relaxed);
+    let mode = mode.min(HYBRID_FG);
+    if mode != stereo_mode() {
+        if mode == 3 {
+            // Re-enter Synced on the live left pass, before any frozen right pass.
+            SYNCED_PASS.store(0, Ordering::Release);
+        }
+        crate::xr::reset_camera_pairing();
+        STEREO_MODE.store(mode, Ordering::Relaxed);
+    }
 }
 pub fn stereo_converged() -> bool {
     STEREO_MODE.load(Ordering::Relaxed) == 1
@@ -4751,6 +4773,18 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     _=>{}
                 }
                 let n = FRAMES_SUBMITTED.fetch_add(1, Ordering::Relaxed) + 1;
+                if work.is_some() && n.is_multiple_of(90) {
+                    if crate::xr::enabled() {
+                        use crate::xr::{gi, reflections::{self, Kind}};
+                        // Independent snapshots. Never hold a game lock across another
+                        // lock or across file I/O. None means a busy lane, not a reset.
+                        vr_log(&format!(
+                            "vr: RT totals #{n} ms={} head={head_on} osr={osr_active} pd_afw={pd_active} tier={} cam[seen,allowed,untagged,invalid,gi_first,sr_first,miss]={:?} GI[dispatch,same,errors]={:?} refl[seen,allowed,dispatch,remap,errors] opaque={:?} alpha={:?}",
+                            elapsed_ms(), adaptive_tier(), gi::camera::counters(), gi::counters(),
+                            reflections::counters(Kind::Opaque), reflections::counters(Kind::Alpha)
+                        ));
+                    }
+                }
                 if pace_last_copy != 0 {
                     if copy_val == pace_last_copy {
                         pace_repeats += 1;

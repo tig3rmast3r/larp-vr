@@ -1079,19 +1079,18 @@ pub(crate) fn is_skipped(this: This) -> bool {
         // so every RT shader still writes clean miss/fallback outputs each frame with ZERO frozen
         // RT lighting ghosts stuck to the headset!
         // Safe Pass-1 Stereo Reuse (`dt = 0` Right eye in Synced Sequential Stereo).
-        // Reuse world-space GI caches (IrradianceCache + DensityShadowMapMips) AND the 8
-        // `ScreenProbes_TraceRays*` RTGI probe raytracers on Pass 1 so the Right eye (`dt = 0`,
-        // shifted 63 mm) never overwrites/pollutes the Left eye's single-history temporal RTGI
-        // probe buffer (which causes indoor GI shadows to jump back and forth every frame!).
-        // Keep `RT_REFL` running on BOTH eyes so reflections stay crisp with zero 40-px smudge.
+        // World-space caches are shared. Screen probes need a fresh sample for the
+        // right eye when it owns its own history. Reflections always run in both eyes.
         if crate::vr::pass1_reuse_safe_active() {
-            const PASS1_WORLD_SHADERS: [&str; 14] = [
+            const PASS1_WORLD_SHADERS: [&str; 6] = [
                 "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
                 "a74a0746279f960d", // IrradianceCache_GatherVBuffer
                 "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar
                 "5f13c9550dc4ab39", // IrradianceCache_ShadowTrace
                 "e07a678d3f79d4cd", // CS_IrradianceCache_RegisterAllocationRequests
                 "5b2ce592c3a5dd09", // CS_DensityShadowMapMips
+            ];
+            const PASS1_SCREEN_PROBES: [&str; 8] = [
                 // All 8 ScreenProbes_TraceRays variants (Series X + Series S / Mixed + Shared)
                 "0f9382de73901605", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning
                 "306e8053bb5c7b83", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
@@ -1102,7 +1101,11 @@ pub(crate) fn is_skipped(this: This) -> bool {
                 "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
                 "f76abe011ea678b3", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning
             ];
-            if shaders.iter().any(|s| PASS1_WORLD_SHADERS.contains(&s.hash.as_str())) {
+            let shared_history = !crate::xr::enabled();
+            if shaders.iter().any(|s| {
+                PASS1_WORLD_SHADERS.contains(&s.hash.as_str())
+                    || (shared_history && PASS1_SCREEN_PROBES.contains(&s.hash.as_str()))
+            }) {
                 return true;
             }
         }

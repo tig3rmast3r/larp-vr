@@ -513,7 +513,8 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         //    tag stamped into `camFrame.near` bits `1..6` (64-slot ring) for ALL VR modes (Depth 3D,
         //    Mono, AER, Synced) so `dlssfg` binds the exact rendered `head_q` directly to each frame!
         let pose_tag = larp_gpu::vr::stamp_cam_render_pose_q(hd.head_q);
-        let eye_bit = if let Some((eye, eye_shift_m)) = larp_gpu::vr::aer_next_eye_shift() {
+        let shifted = larp_gpu::vr::aer_next_eye_shift();
+        let eye_bit = if let Some((eye, eye_shift_m)) = shifted {
             let right = f[0];
             for i in 0..3 {
                 let d = right[i] * eye_shift_m;
@@ -534,6 +535,9 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         let near_val = unsafe { near_ptr.read_unaligned() };
         if near_val.is_finite() && near_val > 0.0 {
             let tagged = f32::from_bits((near_val.to_bits() & !0x7Fu32) | ((pose_tag & 0x3Fu32) << 1) | eye_bit);
+            if shifted.is_some() {
+                larp_gpu::xr::record_camera(tagged, hd.recenter_gen);
+            }
             unsafe { near_ptr.write_unaligned(tagged) };
         }
 

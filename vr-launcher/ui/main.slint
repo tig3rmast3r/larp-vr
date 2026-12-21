@@ -158,6 +158,8 @@ export component MainWindow inherits Window {
     in-out property <int> dlss-nr-mode: 0;
     in-out property <int> dlss-nr-style: 2;
     in-out property <int> rt-mode: 1;
+    in-out property <bool> rt-per-eye: true;
+    private property <bool> show-rt-per-eye: root.aer-reconstruction || root.stereo-mode == 3;
     in-out property <int> console-profile: 0;
     in-out property <int> perf-overlay: 1;
     in-out property <int> ipd-tenths: 630; // 63.0 mm
@@ -841,6 +843,15 @@ export component MainWindow inherits Window {
                             }
                         }
 
+                        if root.show-rt-per-eye : SettingRow {
+                            title: "FIX RT GI and Reflection flickering";
+                            subtitle: "Keeps separate histories for each eye and automatically disables Deferred Command Lists for this VR mode.";
+                            CheckBox {
+                                text: root.rt-per-eye ? "On" : "Off";
+                                checked <=> root.rt-per-eye;
+                            }
+                        }
+
                         SettingRow {
                             title: "Console Profile";
                             subtitle: "PS5 Pro (VR-Tuned) runs Series X with higher textures, water, hair & shadows (no heavy RR/ultra BVH/RT shadows).";
@@ -944,7 +955,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        SettingRow {
+                        if !root.show-rt-per-eye || !root.rt-per-eye : SettingRow {
                             title: "Deferred Command Lists (LARP_DEFER_LISTS)";
                             subtitle: "Off can eliminate micro-stuttering and improve frame pacing in VR.";
                             ComboBox {

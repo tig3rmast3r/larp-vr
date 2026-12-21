@@ -1048,6 +1048,14 @@ fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
 }
 
+/// The two temporal resolves must read their private t252 list, including
+/// the patched previous VP and motion texture. Promoting any of these to
+/// direct root descriptors would silently read the opposite eye again.
+fn reflection_list_resolve(shaders: &[Arc<Shader>]) -> bool {
+    matches!(shaders, [cs] if cs.stage == "compute"
+        && crate::xr::reflections::Kind::of(&cs.hash).is_some())
+}
+
 /// #2810: enumerate complete stage translations in a fixed order. Each
 /// retry rebuilds the root layout and PSO from the original shader pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1122,7 +1130,14 @@ impl HostPipeline {
             });
         }
         let lean = if guarded { LeanStages::All } else { LeanStages::None };
-        let built = BuiltPipeline::build(shaders, g, quad, false, lean)?;
+        let built = if reflection_list_resolve(shaders) && crate::xr::enabled_at_launch() {
+            BuiltPipeline::build(shaders, g, quad, false, LeanStages::All).or_else(|| {
+                tracing::warn!(?shaders, "AER: reflection list translation unavailable, using original resolve");
+                BuiltPipeline::build(shaders, g, quad, false, lean)
+            })
+        } else {
+            BuiltPipeline::build(shaders, g, quad, false, lean)
+        }?;
         // Derive bind-only metadata after all root-budget and fallback retries.
         for stage in &built.stages {
             stage.plan.promoted_slots.get_or_init(|| {
@@ -2648,6 +2663,16 @@ mod tests {
         masks.mark(64, true);
         masks.mark(u32::MAX, false);
         assert_eq!((masks.data, masks.rtas), (1 << 63, 1 << 63));
+    }
+
+    #[test]
+    fn reflection_list_resolve_is_limited_to_the_two_indirect_temporal_stages() {
+        for hash in ["71883e40620a567a", "34992f2b65a789a5"] {
+            assert!(reflection_list_resolve(&[guard_shader("compute", hash)]));
+            assert!(!reflection_list_resolve(&[guard_shader("pixel", hash)]));
+            assert!(!reflection_list_resolve(&[guard_shader("compute", hash), guard_shader("compute", hash)]));
+        }
+        assert!(!reflection_list_resolve(&[guard_shader("compute", "34fb51b8a0312e82")]));
     }
 
     #[test]

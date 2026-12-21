@@ -574,6 +574,10 @@ fn apply_vr_history_fix(build: &larp_game::KnownBuild, base: usize) {
     if !larp_gpu::vr::active() {
         return;
     }
+    if larp_gpu::xr::enabled_at_launch() {
+        println!("dlss           VR RT history: per-eye GI and reflections, original accumulation lengths, deferred command lists off");
+        return;
+    }
     let mode = larp_gpu::vr::rt_history_fix();
     let frames = larp_gpu::vr::rt_refl_history();
     let stereo = larp_gpu::vr::stereo_mode();

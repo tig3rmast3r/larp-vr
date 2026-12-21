@@ -50,6 +50,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_dlss_nr_mode(cfg.dlss_nr_mode);
     ui.set_dlss_nr_style(cfg.dlss_nr_style);
     ui.set_rt_mode(cfg.rt_mode);
+    ui.set_rt_per_eye(cfg.rt_per_eye);
     ui.set_console_profile(cfg.console_profile);
     ui.set_perf_overlay(cfg.perf_overlay);
     ui.set_ipd_tenths((cfg.ipd_mm * 10.0).round() as i32);
@@ -84,16 +85,17 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_ram_trim(cfg.ram_trim);
 }
 
-fn sync_reconstruction_framework(ui: &MainWindow, cfg: &mut LauncherConfig) {
-    cfg.sync_reconstruction_framework(ui.get_reconstruction_framework());
+fn sync_vr_preferences(ui: &MainWindow, cfg: &mut LauncherConfig) {
+    cfg.sync_vr_preferences(ui.get_stereo_mode(), ui.get_reconstruction_framework(), ui.get_rt_per_eye());
+    ui.set_stereo_mode(cfg.stereo_mode);
     ui.set_reconstruction_framework(cfg.reconstruction_framework);
+    ui.set_rt_per_eye(cfg.rt_per_eye);
 }
 
 fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.game_dir = ui.get_game_dir().to_string();
     cfg.display_mode = ui.get_display_mode();
-    cfg.stereo_mode = ui.get_stereo_mode();
-    sync_reconstruction_framework(ui, cfg);
+    sync_vr_preferences(ui, cfg);
     cfg.fps_lock = if ui.get_dlss_fg_mult() == 1 { 2 } else { 1 };
     cfg.vfov = ui.get_vfov();
     cfg.sharpness_pct = ui.get_sharpness_pct();
@@ -263,7 +265,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let mut c = cfg.lock().unwrap();
                 c.game_dir = path_str;
                 if valid {
-                    sync_reconstruction_framework(&ui, &mut c);
+                    sync_vr_preferences(&ui, &mut c);
                     let _ = c.save();
                     ui.set_status_error(false);
                     ui.set_status_text("Game folder verified and saved.".into());

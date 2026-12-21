@@ -4,6 +4,18 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{GAME_EXE, LauncherConfig, data_dir, normalize_game_dir};
 
+fn deferred_lists_for_launch(vr_mode: bool, stereo_mode: i32, rt_per_eye: bool, preference: i32) -> &'static str {
+    // Per-eye RT needs the camera from the title's recording thread.
+    if vr_mode && rt_per_eye && matches!(stereo_mode, 2 | 3 | 5) {
+        return "0";
+    }
+    match preference {
+        1 => "0",
+        2 => "auto",
+        _ => "1",
+    }
+}
+
 pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
     let larp_exe = cfg.install_dir.join("larp.exe");
     if !larp_exe.is_file() {
@@ -67,12 +79,13 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
         cmd.env("LARP_VR", "0");
     }
 
-    let defer_lists = match cfg.defer_lists {
-        1 => "0",
-        2 => "auto",
-        _ => "1",
-    };
-    cmd.env("LARP_DEFER_LISTS", defer_lists);
+    // Explicit title diagnostics can remove the histories entirely.
+    let denoisers = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
+    let histories = denoisers.trim() != "0" && !denoisers.trim().eq_ignore_ascii_case("histories");
+    cmd.env(
+        "LARP_DEFER_LISTS",
+        deferred_lists_for_launch(vr_mode, cfg.stereo_mode, cfg.rt_per_eye && histories, cfg.defer_lists),
+    );
 
     let mip_bias = match cfg.mip_bias {
         1 => "auto",
@@ -174,4 +187,27 @@ fn system_ram_gb() -> u64 {
 #[cfg(not(windows))]
 fn system_ram_gb() -> u64 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deferred_lists_for_launch;
+
+    #[test]
+    fn only_per_eye_rt_in_aer_and_synced_vr_overrides_deferred_lists() {
+        for (preference, saved) in [(0, "1"), (1, "0"), (2, "auto")] {
+            for mode in [2, 3, 5] {
+                assert_eq!(deferred_lists_for_launch(true, mode, true, preference), "0");
+                assert_eq!(deferred_lists_for_launch(true, mode, false, preference), saved);
+            }
+            for fix in [false, true] {
+                for mode in [0, 1, 4, 6, 7] {
+                    assert_eq!(deferred_lists_for_launch(true, mode, fix, preference), saved);
+                }
+                for mode in 0..=7 {
+                    assert_eq!(deferred_lists_for_launch(false, mode, fix, preference), saved);
+                }
+            }
+        }
+    }
 }
