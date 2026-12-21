@@ -14,7 +14,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 
-// Matches ofxr_osr_v1 in larp/abi.h. Resource pointers are borrowed in
+// Both exports share these layouts. Resource pointers are borrowed in
 // both directions. The original matrix rows are right, up, back, position.
 #[repr(C)]
 struct Frame {
@@ -51,7 +51,18 @@ struct Receipt {
 }
 
 const _: () = assert!(size_of::<Frame>() == 184 && size_of::<Receipt>() == 24);
-type Entry = unsafe extern "C" fn(*const Frame, *mut Receipt) -> i32;
+type EntryV1 = unsafe extern "C" fn(*const Frame, *mut Receipt) -> i32;
+type EntryV2 = unsafe extern "C" fn(*const Frame, *mut Receipt, u32) -> i32;
+
+#[derive(Clone, Copy)]
+enum Entry {
+    V1(EntryV1),
+    V2(EntryV2),
+}
+
+fn cabin_flags(v2: bool, in_vehicle: bool, third_person: bool) -> u32 {
+    u32::from(v2 && in_vehicle && !third_person)
+}
 
 fn load() -> Result<Entry, String> {
     let path = std::env::current_exe()
@@ -73,13 +84,17 @@ fn load() -> Result<Entry, String> {
             std::io::Error::last_os_error()
         ));
     }
+    // Keep the module loaded for the entire process, including any queued GPU work.
+    if let Some(symbol) = unsafe { GetProcAddress(module, c"ofxr_osr_v2".as_ptr().cast()) } {
+        vr_log(&format!("vr: OSR loaded {} (ofxr_osr_v2)", path.display()));
+        return Ok(Entry::V2(unsafe { std::mem::transmute::<_, EntryV2>(symbol) }));
+    }
     let Some(symbol) = (unsafe { GetProcAddress(module, c"ofxr_osr_v1".as_ptr().cast()) }) else {
         unsafe { FreeLibrary(module) };
-        return Err(format!("{}: missing ofxr_osr_v1", path.display()));
+        return Err(format!("{}: missing ofxr_osr_v2 and ofxr_osr_v1", path.display()));
     };
-    // Keep the module loaded for the entire process, including any queued GPU work.
     vr_log(&format!("vr: OSR loaded {} (ofxr_osr_v1)", path.display()));
-    Ok(unsafe { std::mem::transmute::<_, Entry>(symbol) })
+    Ok(Entry::V1(unsafe { std::mem::transmute::<_, EntryV1>(symbol) }))
 }
 
 fn physical_eye(stale: u32, baseline: f32) -> u32 {
@@ -98,6 +113,7 @@ pub(super) struct Controller {
     entry: Option<Entry>,
     guides: [Option<DepthSnapshot>; 2],
     detached_seq: Option<u64>,
+    last_flags: Option<u32>,
     pending_reset: bool,
     state: Option<(u32, i32)>,
     // Distinct guides, repeated calls, skipped sequences, produced, warming, errors.
@@ -125,6 +141,17 @@ impl Controller {
 
     pub(super) fn invalidate(&mut self) {
         self.pending_reset = true;
+    }
+
+    fn cabin_reset(&self, seq: u64, flags: u32) -> Option<bool> {
+        let changed = self.last_flags.is_some_and(|last| last != flags);
+        // The camera hook can switch seats while the display worker still
+        // sees a repeat. Never reinterpret that old image in the new mode.
+        let last = self.guides[0].as_ref().map(|g| g.seq).or(self.detached_seq);
+        if changed && last == Some(seq) {
+            return None;
+        }
+        Some(changed)
     }
 
     /// Once the display fence retires, release the guide leases while AFW
@@ -198,6 +225,12 @@ impl Controller {
         in_flight: &mut Vec<DepthSnapshot>,
     ) -> Option<ID3D12Resource> {
         let entry = self.entry?;
+        let flags = cabin_flags(
+            matches!(entry, Entry::V2(_)),
+            super::in_vehicle(),
+            super::third_person_active(),
+        );
+        let cabin_reset = self.cabin_reset(fresh.seq, flags)?;
         let (Some(depth), Some(motion), Some(camera)) = (
             fresh.depth.as_deref(),
             fresh.motion.as_deref(),
@@ -251,7 +284,7 @@ impl Controller {
             ipd_metres: super::ipd_mm() * 0.001,
             inverted: fresh.depth_inverted.into(),
             jittered: fresh.vectors_jittered.into(),
-            reset: u32::from(self.reset_for(fresh)),
+            reset: u32::from(cabin_reset || self.reset_for(fresh)),
             camera,
         };
         let mut receipt = Receipt {
@@ -261,7 +294,22 @@ impl Controller {
             history: 0,
             output: std::ptr::null_mut(),
         };
-        let rc = unsafe { entry(&input, &mut receipt) };
+        let rc = unsafe {
+            match entry {
+                Entry::V1(call) => call(&input, &mut receipt),
+                Entry::V2(call) => call(&input, &mut receipt, flags),
+            }
+        };
+        if cabin_reset {
+            // Retire both old guides with this submission's fence.
+            in_flight.extend(self.guides.iter_mut().filter_map(Option::take));
+        }
+        if rc >= 0 {
+            if self.last_flags.unwrap_or_default() != flags {
+                vr_log(&format!("vr: OSR first-person cabin={} seq={}", flags != 0, fresh.seq));
+            }
+            self.last_flags = Some(flags);
+        }
         self.retain_guide(fresh, in_flight);
 
         let output = if rc == 1 && receipt.status <= 1 {
@@ -334,6 +382,30 @@ mod tests {
     }
 
     #[test]
+    fn only_v2_first_person_vehicles_select_cabin() {
+        assert_eq!(cabin_flags(true, true, false), 1);
+        assert_eq!(cabin_flags(true, true, true), 0);
+        assert_eq!(cabin_flags(true, false, false), 0);
+        assert_eq!(cabin_flags(true, false, true), 0);
+        assert_eq!(cabin_flags(false, true, false), 0);
+    }
+
+    #[test]
+    fn cabin_changes_skip_replays_then_reset_once_in_both_directions() {
+        let mut controller = Controller::default();
+        assert_eq!(controller.cabin_reset(1, 1), Some(false));
+        for (old, new) in [(0, 1), (1, 0)] {
+            controller.last_flags = Some(old);
+            controller.detached_seq = Some(42);
+            assert_eq!(controller.cabin_reset(42, old), Some(false));
+            assert_eq!(controller.cabin_reset(42, new), None);
+            assert_eq!(controller.cabin_reset(43, new), Some(true));
+            controller.last_flags = Some(new);
+            assert_eq!(controller.cabin_reset(44, new), Some(false));
+        }
+    }
+
+    #[test]
     fn replays_keep_previous_guide_and_do_not_consume_resets() {
         let guide = |seq| DepthSnapshot {
             seq,
@@ -367,6 +439,9 @@ mod tests {
         assert_eq!(controller.guides[0].as_ref().unwrap().seq, 5);
         assert_eq!(controller.counts[..3], [3, 2, 2]);
         assert!(!controller.reset_for(&guide(6)));
+        controller.last_flags = Some(0);
+        assert_eq!(controller.cabin_reset(5, 1), None);
+        assert_eq!(controller.cabin_reset(6, 1), Some(true));
 
         controller.detach();
         controller.detach();
