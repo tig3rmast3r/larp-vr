@@ -13,6 +13,11 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 # Core executable, launcher & optional drop-in installer scripts
 Copy-Item (Join-Path $repo "target\release\larp.exe") $stage -Force
+# A locally staged x64 loader supports runtimes outside the usual install paths.
+$loader = Join-Path $repo "target\release\openxr_loader.dll"
+if (Test-Path -LiteralPath $loader -PathType Leaf) {
+    Copy-Item -LiteralPath $loader -Destination $stage
+}
 $guiLauncher = Join-Path $repo "vr-launcher\target\release\LarpVRLauncher.exe"
 if (Test-Path $guiLauncher) {
     Copy-Item $guiLauncher $stage -Force

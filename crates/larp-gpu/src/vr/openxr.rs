@@ -782,15 +782,32 @@ fn exe_dir() -> Option<PathBuf> {
     path.parent().map(PathBuf::from)
 }
 
-fn load_openxr_library() -> Result<(HMODULE, PathBuf), String> {
+fn system_loader_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = [0u16; 32768];
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    (0 < len && len < buffer.len()).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+}
+
+fn openxr_loader_candidates(
+    override_path: Option<&str>,
+    directory: Option<PathBuf>,
+    system: Option<PathBuf>,
+) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("LARP_OPENXR_LOADER") {
+    if let Some(p) = override_path {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
             candidates.push(PathBuf::from(trimmed));
         }
     }
-    if let Some(dir) = exe_dir() {
+    if let Some(dir) = directory {
+        candidates.push(dir.join("openxr_loader.dll"));
+    }
+    // A bare filename may resolve to the rejected app-local DLL again.
+    if let Some(dir) = system {
         candidates.push(dir.join("openxr_loader.dll"));
     }
     candidates.push(PathBuf::from("openxr_loader.dll"));
@@ -799,12 +816,45 @@ fn load_openxr_library() -> Result<(HMODULE, PathBuf), String> {
     ));
     candidates.push(PathBuf::from(r"C:\Program Files\Steam\steamapps\common\SteamVR\bin\win64\openxr_loader.dll"));
 
+    candidates
+}
+
+#[cfg(test)]
+mod loader_tests {
+    use super::*;
+    #[test]
+    fn standalone_loader_precedes_system_search_and_respects_explicit_override() {
+        let root = PathBuf::from(r"C:\VR standalone");
+        let local = root.join("openxr_loader.dll");
+        let system_dir = PathBuf::from(r"C:\Windows\System32");
+        let system = system_dir.join("openxr_loader.dll");
+        let search = PathBuf::from("openxr_loader.dll");
+        let override_path = r"D:\Custom loader\openxr_loader.dll";
+        let paths = openxr_loader_candidates(Some(" "), Some(root.clone()), Some(system_dir.clone()));
+        assert_eq!(&paths[..2], &[local.clone(), system.clone()]);
+        let paths = openxr_loader_candidates(Some(override_path), Some(root), Some(system_dir));
+        assert_eq!(&paths[..4], &[PathBuf::from(override_path), local, system, search.clone()]);
+        assert_eq!(openxr_loader_candidates(None, None, None)[0], search);
+    }
+}
+
+fn load_openxr_library() -> Result<(HMODULE, PathBuf, PfnGetInstanceProcAddr), String> {
+    let override_path = std::env::var("LARP_OPENXR_LOADER").ok();
     let mut tried = Vec::new();
-    for path in candidates {
+    for path in openxr_loader_candidates(override_path.as_deref(), exe_dir(), system_loader_directory()) {
         let w = wide_null(path.as_os_str());
         let h = unsafe { LoadLibraryW(w.as_ptr()) };
         if !h.is_null() {
-            return Ok((h, path));
+            // Reject incomplete app-local loaders before trying the system runtime.
+            unsafe {
+                if let Some(sym) = GetProcAddress(h, b"xrGetInstanceProcAddr\0".as_ptr()) {
+                    let get_proc: PfnGetInstanceProcAddr = std::mem::transmute(sym);
+                    return Ok((h, path, get_proc));
+                }
+                FreeLibrary(h);
+            }
+            tried.push(format!("{} (missing xrGetInstanceProcAddr)", path.display()));
+            continue;
         }
         tried.push(path.display().to_string());
     }
@@ -1010,17 +1060,8 @@ impl OpenXrSession {
     // Both the pre-launch query and the actual session must use the same
     // loader, application identity, extension negotiation and HMD.
     fn connect() -> Result<(HMODULE, XrInstance, XrSystemId, Functions, bool), String> {
-        let (module, loaded_path) = load_openxr_library()?;
+        let (module, loaded_path, get_proc) = load_openxr_library()?;
         tracing::info!(path = %loaded_path.display(), "vr: loaded OpenXR loader");
-
-        let get_proc: PfnGetInstanceProcAddr = unsafe {
-            let sym = GetProcAddress(module, b"xrGetInstanceProcAddr\0".as_ptr());
-            let Some(f) = sym else {
-                FreeLibrary(module);
-                return Err("openxr_loader.dll does not export xrGetInstanceProcAddr".into());
-            };
-            std::mem::transmute(f)
-        };
 
         let create_instance: PfnCreateInstance =
             unsafe { load_proc(get_proc, XR_NULL_HANDLE, c"xrCreateInstance") }.inspect_err(|_| unsafe {
