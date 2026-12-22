@@ -1025,6 +1025,7 @@ struct Context {
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
     eye_dispatches: [AtomicU64; 2],
+    alternate_flat: AtomicBool,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -1198,6 +1199,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
         eye_dispatches: [AtomicU64::new(0), AtomicU64::new(0)],
+        alternate_flat: AtomicBool::new(false),
         fsr,
         xess,
     };
@@ -1932,7 +1934,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
-    let reset = read::<u8>(desc, 0x198) != 0;
+    // The flat stream reuses eye zero. Invalidate history on both edges
+    // so the cutscene and the next stereo pair cannot share temporal data.
+    let alternate_flat = crate::vr::active() && crate::vr::alternate_selected() && crate::vr::screen_view();
+    let changed = ctx.alternate_flat.swap(alternate_flat, Relaxed) != alternate_flat;
+    if changed {
+        // Break both SR feature sequences, even with stereo MV correction
+        // disabled or when one eye misses the first render after a cut.
+        for eye in &ctx.eye_dispatches { eye.fetch_add(1, Relaxed); }
+    }
+    let reset = read::<u8>(desc, 0x198) != 0 || changed;
     crate::xr::at_upscale(render, reset, ctx.flags & FFX_DEPTH_INVERTED != 0);
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() && ctx.xess.is_none() {
@@ -2100,17 +2111,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let native_output = BUDGETED_OUTPUT.get().copied().filter(|_| f32::from_bits(selection() as u32) == 1.0);
         let request = feature_request(crate::console::current(), native_output, ctx.max_render, render, upscale, auto_exposure);
         let hdr = ctx.flags & FFX_HDR != 0;
-        let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
+        let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
         let fov = read(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
         let stereo_mvec_on = *STEREO_MVEC_ENABLED.get_or_init(|| {
             std::env::var("LARP_VR_STEREO_MVEC").map_or(true, |v| v.trim() != "0")
         });
-        let afw = crate::vr::active() && crate::vr::afw_enabled();
-        let (eye, sr_vectors, sr_vectors_hold) = if stereo_mvec_on && crate::vr::active() && (crate::vr::stereo_synced() || afw) {
+        // Each Alternate AER present advances simulation, just like AFW.
+        // On startup/cuts the correction pass may not have a previous view.
+        // Still route SR to the rendered eye rather than always using eye 0.
+        let alternate = !alternate_flat && crate::vr::active() && crate::vr::alternate_selected();
+        let fallback_eye = if alternate { (planes[0].min(planes[1]).to_bits() & 1) as usize } else { 0 };
+        let afw = alternate || crate::vr::active() && crate::vr::afw_enabled();
+        let (eye, sr_vectors_hold, same_eye_guide) = if stereo_mvec_on && crate::vr::active() && (crate::vr::stereo_synced() || afw) {
             if let (Some(dres), Some(mvres)) = (depth_res.as_ref(), vectors_res.as_ref()) {
-                if let Some((cam_eye, fixed_mv)) = stereo_mvec::fix(
-                    &list.list,
+                if let Some((cam_eye, fixed_mv, composed)) = stereo_mvec::fix(
+                    list,
                     dres,
                     mvres,
                     render,
@@ -2122,17 +2138,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     afw,
                     jitter,
                     ctx.flags & FFX_MV_JITTERED != 0,
+                    ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 ) {
-                    let ptr = fixed_mv.as_raw();
-                    (cam_eye, ptr, Some(fixed_mv))
+                    (cam_eye, Some(fixed_mv), composed)
                 } else {
-                    (0usize, vectors, None)
+                    (fallback_eye, None, None)
                 }
             } else {
-                (0usize, vectors, None)
+                (fallback_eye, None, None)
             }
         } else {
-            (0usize, vectors, None)
+            (fallback_eye, None, None)
         };
         if let Some(ref hold) = sr_vectors_hold {
             list.keep(hold);
@@ -2271,7 +2287,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // CheekyFoveated Peripheral DLAA: run a lightweight 1/2-scale per-eye DLAA pass on
             // the full frame so the peripheral region outside the fovea box is temporally
             // anti-aliased instead of raw jittered/noisy bilinear pixels.
-            let sr_vectors_res = sr_vectors_hold.as_ref().or(vectors_res.as_ref());
+            // The producer holds the cabin lease through GPU completion.
+            // Use one field for the centre and periphery, keeping the base
+            // stereo ring available to the independent FG path below.
+            let sr_vectors_res = sr_vectors_hold.as_ref()
+                .map(|base| stereo_mvec::sr_input(base, same_eye_guide.as_ref()))
+                .or(vectors_res.as_ref());
+            let sr_vectors = sr_vectors_res.map_or(vectors, Interface::as_raw);
             let mut periph_dlaa_out: Option<(ID3D12Resource, foveated::FoveatedRect)> = None;
             if let (Some(r), Some(cres), Some(dres), Some(mvres), Some(ores)) =
                 (fov_rect, color_res.as_ref(), depth_res.as_ref(), sr_vectors_res, dlss_out_res)
@@ -2461,6 +2483,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 },
                 crop_only,
+                alternate_flat,
+                same_eye_guide.filter(|_| alternate),
             );
         }
     });
@@ -4191,6 +4215,9 @@ mod neural_rendering {
 ///   (`Right(N-1) -> Right(N)`) and adds depth-verified dynamic object motion reprojected from
 ///   Pass 0's cache at the identical timestamp (`dt = 0`).
 mod stereo_mvec {
+    mod cabin;
+    #[cfg(test)]
+    mod recovery_gpu;
     use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
@@ -4211,7 +4238,7 @@ cbuffer PC : register(b0) {
     uint depth_inverted;
     uint alternating;
     uint history_valid;
-    uint _pad2;
+    float recovery_limit; // reversed Z, zero disables local recovery
     float2 history_offset;
 };
 
@@ -4230,6 +4257,26 @@ float2 project_uv(float4 c, float2 fallback_uv, out float out_d) {
     float2 ndc = c.xy * inv_w;
     out_d = c.z * inv_w;
     return float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+}
+
+// An object travelling with the camera can fail the static-world Z
+// prediction even where both measured intervals follow the same surface.
+// Require local support in BOTH renders before accepting that history.
+// Keep the original depth test for every successful world reprojection.
+bool local_support(int2 p, float z, float2 flow, float4 old, float2 size, float2 scale) {
+    bool ok = false;
+    if (all(p >= 0) && all(p < int2(size))) {
+        float d = src_depth.Load(int3(p, 0));
+        float2 mv = src_aux.Load(int3(p, 0)).xy * scale;
+        float2 at = float2(p) + 0.5 + mv + history_offset;
+        if (abs(d-z) <= 0.04 * z && all(abs(mv-flow) <= 1.5)
+            && all(at >= 0) && all(at < size)) {
+            float4 prior = prev_flow.Load(int3(int2(at), 0));
+            ok = prior.w > 0.5 && abs(prior.z-old.z) <= 0.04 * old.z
+                && abs(prior.z-d) <= 0.04 * d && all(abs(prior.xy-old.xy) <= 1.5);
+        }
+    }
+    return ok;
 }
 
 [RootSignature(RS)]
@@ -4263,7 +4310,9 @@ void CS_FixLeft(uint3 tid : SV_DispatchThreadID) {
         // AER advances twice per eye. Compose consecutive backward flows at
         // the reprojected coordinate, including changes in object velocity.
         bool valid = all(isfinite(mv_game_px)) && all(abs(mv_game_px) < ren_sz);
-        dst_cache[p] = float4(valid ? mv_game_px : float2(0,0), d, valid ? 1.0 : 0.0);
+        // Preserve the same N1 validity test (w > 0.5). Mark a recovered
+        // N2 neighbour so Hybrid won't replace it on a silhouette.
+        float cache_valid = valid ? 1.0 : 0.0;
         float2 prev = float2(p) + 0.5 + mv_game_px + history_offset;
         if (history_valid != 0 && valid && all(prev >= 0) && all(prev < ren_sz)) {
             // At a silhouette the nearest texel can belong to a different
@@ -4271,7 +4320,8 @@ void CS_FixLeft(uint3 tid : SV_DispatchThreadID) {
             // opposing motion vectors across that edge.
             float tolerance = max(1e-5, 0.04 * abs(d_wrong));
             float4 old = prev_flow.Load(int3(int2(prev), 0));
-            if (old.w < 0.5 || abs(old.z - d_wrong) > tolerance) {
+            bool search = old.w < 0.5 || abs(old.z - d_wrong) > tolerance;
+            if (search) {
                 float best = 1.0;
                 int2 base = int2(floor(prev - 0.5));
                 [unroll] for (int i = 0; i < 4; ++i) {
@@ -4285,12 +4335,30 @@ void CS_FixLeft(uint3 tid : SV_DispatchThreadID) {
                     }
                 }
             }
-            if (old.w > 0.5 && abs(old.z - d_wrong) <= tolerance) {
+            bool matched = old.w > 0.5 && abs(old.z - d_wrong) <= tolerance;
+            // A failed 2x2 search leaves the actual nearest sample in old.
+            // Never replace a missing vector or bridge two different depths.
+            [branch] if (!matched && d > 0 && d < recovery_limit && old.w > 0.5
+                    && abs(old.z-d) <= 0.04 * d) {
+                float2 end = prev - history_offset + old.xy;
+                if (all(end >= 0) && all(end < ren_sz)) {
+                    int2 q = int2(p);
+                    bool h = local_support(q+int2(-1,0),d,mv_game_px,old,ren_sz,mv_scale)
+                          || local_support(q+int2( 1,0),d,mv_game_px,old,ren_sz,mv_scale);
+                    bool v = local_support(q+int2(0,-1),d,mv_game_px,old,ren_sz,mv_scale)
+                          || local_support(q+int2(0, 1),d,mv_game_px,old,ren_sz,mv_scale);
+                    matched = h && v;
+                }
+            }
+            if (matched) {
                 float2 combined = mv_game_px + old.xy;
-                if (all(isfinite(combined)) && all(abs(combined) < ren_sz))
+                if (all(isfinite(combined)) && all(abs(combined) < ren_sz)) {
                     mv_fixed_px = combined;
+                    if (search) cache_valid = 2.0;
+                }
             }
         }
+        dst_cache[p] = float4(valid ? mv_game_px : float2(0,0), d, cache_valid);
     } else {
         dst_cache[p] = float4(mv_obj_px, d, mv_game_px.x);
     }
@@ -4424,12 +4492,12 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         depth_inverted: u32,
         alternating: u32,
         history_valid: u32,
-        _pad2: u32,
+        recovery_limit: f32,
         history_offset: [f32; 2],
     }
 
     const TABLES: u32 = 64;
-    const TABLE_SLOTS: u32 = 5; // t0, t1, t2, u0, u1
+    const TABLE_SLOTS: u32 = 10; // Two t0..2, u0..1 tables per slot (SR and optional cabin).
     const RING_SLOTS: usize = 6;
 
     struct Pass {
@@ -4462,7 +4530,9 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         prev_eye: [Option<View>; 2],
         last_any: Option<View>,
         afw: bool,
-        history: Option<(usize, [u32; 2], f32, [f32; 2])>,
+        history: Option<(usize, [u32; 2], f32, [f32; 2], Option<u8>)>,
+        cabin_frames: u8,
+        recording: u64,
         pass0_ready: bool,
     }
 
@@ -4474,6 +4544,8 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         last_any: None,
         afw: false,
         history: None,
+        cabin_frames: 0,
+        recording: 0,
         pass0_ready: false,
     });
     static LOGGED_FIRST: AtomicBool = AtomicBool::new(false);
@@ -4544,6 +4616,17 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
+    fn make_pso(device: &ID3D12Device, root: &ID3D12RootSignature, bc: &[u8]) -> Option<ID3D12PipelineState> {
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bc.as_ptr().cast(), BytecodeLength: bc.len() },
+            ..Default::default()
+        };
+        let pso = unsafe { device.CreateComputePipelineState(&desc) }.ok();
+        unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+        pso
+    }
+
     fn get_pass() -> Option<&'static Pass> {
         PASS.get_or_init(|| {
             let host = crate::host::host()?;
@@ -4551,18 +4634,8 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
             let left_bc = crate::host::compile(SOURCE, s!("CS_FixLeft"), s!("cs_5_1")).ok()?;
             let right_bc = crate::host::compile(SOURCE, s!("CS_FixRight"), s!("cs_5_1")).ok()?;
             let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &left_bc) }.ok()?;
-            let make_pso = |bc: &[u8]| -> Option<ID3D12PipelineState> {
-                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bc.as_ptr().cast(), BytecodeLength: bc.len() },
-                    ..Default::default()
-                };
-                let pso = unsafe { device.CreateComputePipelineState(&desc) }.ok();
-                unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
-                pso
-            };
-            let pso_left = make_pso(&left_bc)?;
-            let pso_right = make_pso(&right_bc)?;
+            let pso_left = make_pso(device, &root, &left_bc)?;
+            let pso_right = make_pso(device, &root, &right_bc)?;
             let heap: ID3D12DescriptorHeap = unsafe {
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -4584,8 +4657,23 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         .as_ref()
     }
 
+    // Bits 0..6 contain the physical eye and six-bit camera pose tag.
+    // Deferred recording can observe a different camera from this dispatch.
+    fn matching_stamp(camera_near: f32, planes: [f32; 2]) -> bool {
+        let render_near = planes[0].min(planes[1]);
+        camera_near.is_finite() && render_near.is_finite()
+            && (camera_near.to_bits() ^ render_near.to_bits()) & 0x7f == 0
+    }
+
+    pub(super) fn sr_input<'a>(
+        base: &'a ID3D12Resource,
+        guide: Option<&'a crate::dlssfg::AlternateGuide>,
+    ) -> &'a ID3D12Resource {
+        guide.and_then(|g| g.cabin.as_deref()).unwrap_or(base)
+    }
+
     pub(super) fn fix(
-        list: &ID3D12GraphicsCommandList,
+        host_list: &crate::host::HostList,
         depth_res: &ID3D12Resource,
         mv_res: &ID3D12Resource,
         render: [u32; 2],
@@ -4597,7 +4685,9 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         afw: bool,
         jitter: [f32; 2],
         vectors_jittered: bool,
-    ) -> Option<(usize, ID3D12Resource)> {
+        at_output: bool,
+    ) -> Option<(usize, ID3D12Resource, Option<crate::dlssfg::AlternateGuide>)> {
+        let list = &host_list.list;
         let cam = crate::dlssfg::current_camera()?;
         let curr_view = View::of(&cam, planes, fov, depth_inverted)?;
         let eye = (cam.near.to_bits() & 1) as usize;
@@ -4620,6 +4710,10 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
             let dz = curr_view.to_world[3][2] - la.to_world[3][2];
             dx * dx + dy * dy + dz * dz > 64.0 // > 8 m single-frame camera cut
         });
+        // Number dispatches in the same critical section that advances the
+        // motion cache. Submission can discard or reorder these recordings.
+        st.recording = st.recording.wrapping_add(1);
+        let recording = st.recording;
         let prior = st.history.take();
         if reset || jumped || st.afw != afw {
             st.afw = afw;
@@ -4676,21 +4770,34 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         }
         // With unjittered game velocities, convert between the two jittered
         // render grids only for lookup. Never add jitter to the output flow.
+        let exportable = matching_stamp(cam.near, planes) && !vectors_jittered && !at_output
+            && scale.iter().all(|s| s.is_finite())
+            && jitter.iter().all(|j| j.is_finite() && j.abs() <= 1.0);
         let jitter = jitter.map(|j| if j.is_finite() { j.clamp(-1.0, 1.0) } else { 0.0 });
         let history_offset = match prior {
-            Some((_, _, _, prev)) if afw && !vectors_jittered => [jitter[0] - prev[0], jitter[1] - prev[1]],
+            Some((_, _, _, prev, _)) if afw && !vectors_jittered => [jitter[0] - prev[0], jitter[1] - prev[1]],
             _ => [0.0; 2],
         };
-        let history_valid = afw && !need_alloc && prior.is_some_and(|(last, dims, prev_fov, _)| {
+        let history_valid = afw && !need_alloc && prior.is_some_and(|(last, dims, prev_fov, _, _)| {
             last != eye && dims == render && (prev_fov - fov).abs() < 0.01
         });
+        // The SR pass can estimate flow on a cold history. Only export its
+        // two-interval result when both passes match their render stamps.
+        // Preserve the actual intervening eye/pose, not an assumed increment
+        // of the camera ring. Recording and submission can run in different orders.
+        let stamp = exportable.then_some((cam.near.to_bits() & 0x7f) as u8);
+        let composed = if history_valid && exportable { prior.and_then(|p| p.4) } else { None };
+        let cabin = afw && stamp.is_some() && depth_inverted
+            && crate::vr::aer_cabin_view();
+        st.cabin_frames = cabin::advance(st.cabin_frames, cabin, composed.is_some());
+        let cabin_ready = st.cabin_frames == 3;
         if afw {
             let bufs = st.bufs.as_mut()?;
             if bufs.previous.is_none() {
                 bufs.previous = Some(make_uav_tex(device, tex_w, tex_h, DXGI_FORMAT_R16G16B16A16_FLOAT)?);
             }
             std::mem::swap(&mut bufs.pass0_cache, bufs.previous.as_mut()?);
-            st.history = Some((eye, render, fov, jitter));
+            st.history = Some((eye, render, fov, jitter, stamp));
         }
         let bufs = st.bufs.as_mut()?;
         let previous = bufs.previous.clone();
@@ -4739,6 +4846,18 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
 
         let mv_scale_x = if scale[0] == 0.0 { 1.0 } else { scale[0] };
         let mv_scale_y = if scale[1] == 0.0 { 1.0 } else { scale[1] };
+        // The cabin estimator already handles near surfaces with its
+        // own cross-eye occlusion model. The live option extends only the
+        // local correspondence test, leaving that region unchanged.
+        let recovery_limit = if afw && depth_inverted && composed.is_some()
+            && crate::vr::aer_motion_recovery()
+            && matches!(crate::vr::stereo_mode(), 2 | 5 | 8) && !crate::vr::screen_view()
+            && !crate::vr::in_cutscene()
+        {
+            if cabin_ready { cabin::limit(&curr_view) } else { 1.0 }
+        } else {
+            0.0
+        };
         let pc = Constants {
             m_true,
             m_aux,
@@ -4749,7 +4868,7 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
             depth_inverted: u32::from(depth_inverted),
             alternating: u32::from(afw),
             history_valid: u32::from(history_valid),
-            _pad2: 0,
+            recovery_limit,
             history_offset,
         };
 
@@ -4816,7 +4935,19 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
             ));
         }
 
-        Some((eye, dst_mv))
+        let guide = stamp.map(|_| {
+            let stamp = crate::vr::MotionStamp { recording, middle: composed };
+            let cabin = if cabin_ready {
+                previous.as_ref().and_then(|middle| cabin::record(
+                    host_list, device, pass, base_idx + 5, &pc, jitter, &curr_view, prev_same.as_ref()?,
+                    &dst_mv, &pass0_cache, middle,
+                ))
+            } else {
+                None
+            };
+            crate::dlssfg::AlternateGuide { stamp, cabin }
+        });
+        Some((eye, dst_mv, guide))
     }
 
     fn f16_to_f32(bits: u16) -> f32 {
@@ -4931,6 +5062,17 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn same_eye_flow_requires_the_rendered_eye_and_pose_tag() {
+            let near = |bits: u32| f32::from_bits((0.05_f32.to_bits() & !0x7f) | bits);
+            let n = near(0x55);
+            assert!(matching_stamp(n, [n, 1000.0]));
+            assert!(matching_stamp(n, [1000.0, n]));
+            for stale in [near(0x54), near(0x57), near(0x15), f32::NAN] {
+                assert!(!matching_stamp(stale, [1000.0, n]));
+            }
+        }
 
         #[test]
         fn clip_to_clip_right_ipd_shift_projects_left() {

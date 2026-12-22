@@ -34,7 +34,8 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub(crate) const PAD_BACK: u32 = 0x400;
 pub(crate) const BACK_PADS: usize = 5;
 pub(crate) const SCRIPT_BACK: u32 = PAD_BACK << BACK_PADS;
-const BACK_SOURCES: u32 = BACK | SCRIPT_BACK | (((1 << BACK_PADS) - 1) * PAD_BACK);
+pub(crate) const VR_BACK: u32 = SCRIPT_BACK << 1;
+const BACK_SOURCES: u32 = BACK | SCRIPT_BACK | VR_BACK | (((1 << BACK_PADS) - 1) * PAD_BACK);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BackPads {
@@ -149,6 +150,14 @@ fn nearest_u32(steps: &[u32], val: u32) -> usize {
 // Runtime IDs and values in the same display order as the VR launcher.
 const VR_FG_BACKENDS: &[u32] = &[1, 0]; // OFA, DLSS
 const VR_OFA_RESOLUTIONS: &[u32] = &[25, 50];
+const VR_ALTERNATE_OUTPUTS: &[(&str, u32, bool)] = &[
+    ("OFA 1x", 1, false), ("OFA 2x", 2, false),
+    ("Hybrid 1x", 1, true), ("Hybrid 2x", 2, true),
+];
+// Alternate AER has its own saved mode. The optional nonlinear entry is
+// still a launcher flag on mode 5, appended after the standard projections.
+const ALTERNATE_AER_INDEX: usize = 8;
+const NONLINEAR_INDEX: usize = ALTERNATE_AER_INDEX + 1;
 
 #[derive(Clone, Copy, Debug)]
 enum VrRow {
@@ -158,6 +167,8 @@ enum VrRow {
     Resolution,
     StereoMode,
     ReconstructionFramework,
+    AlternateOutput,
+    AerMotionRecovery,
     NonlinearOuter,
     NonlinearGrid,
     NonlinearGaze,
@@ -208,6 +219,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::DisplayMode,
     VrRow::StereoMode,
     VrRow::ReconstructionFramework,
+    VrRow::AlternateOutput,
     VrRow::NonlinearOuter,
     VrRow::NonlinearGrid,
     VrRow::NonlinearGaze,
@@ -215,6 +227,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::FgBackend,
     VrRow::FgHalfLock,
     VrRow::OfaResolution,
+    VrRow::AerMotionRecovery,
     VrRow::Fov,
     VrRow::Sharpening,
     VrRow::TrackedHands,
@@ -269,17 +282,18 @@ fn vr_rows_for(page: usize) -> Vec<VrRow> {
     let osr = reconstruction && larp_gpu::vr::osr_selected();
     let pd_afw = reconstruction && !osr;
     let hybrid = larp_gpu::vr::hybrid_selected();
+    let alternate = larp_gpu::vr::alternate_selected();
     if page == VR_ADV_PAGE {
         return VR_ADV_ROWS
             .iter()
             .copied()
             .filter(|row| match row {
+                VrRow::HybridFill => !hybrid && !osr && !alternate,
+                VrRow::CameraPrediction => !osr && !alternate,
                 VrRow::RtPerEye => larp_gpu::xr::supported_mode(),
                 VrRow::RtHistoryFix | VrRow::RtReflHistory => {
                     !larp_gpu::xr::supported_mode() || !larp_gpu::vr::rt_per_eye()
                 }
-                VrRow::HybridFill => !hybrid && !osr,
-                VrRow::CameraPrediction => !osr,
                 _ => true,
             })
             .collect();
@@ -292,11 +306,13 @@ fn vr_rows_for(page: usize) -> Vec<VrRow> {
         .copied()
         .filter(|row| match row {
             VrRow::ReconstructionFramework => reconstruction,
+            VrRow::AlternateOutput => alternate,
+            VrRow::AerMotionRecovery => reconstruction || alternate,
             VrRow::OfxrMode => !aer,
             VrRow::NonlinearOuter | VrRow::NonlinearGrid | VrRow::NonlinearGaze => mode == 5 && launcher_nonlinear_flag(),
             VrRow::FgBackend => mode == 5,
             VrRow::FgHalfLock => fg_on,
-            VrRow::OfaResolution => mode == 5 && backend == 1,
+            VrRow::OfaResolution => alternate || (mode == 5 && backend == 1),
             VrRow::AfwNear | VrRow::AfwNearVeh => pd_afw || hybrid,
             VrRow::HybridReflect => pd_afw || hybrid,
             VrRow::HybridDebug => hybrid,
@@ -377,6 +393,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
                 "AER + Reconstruction + FrameGen".into(),
                 "Kestrel Hybrid".into(),
                 "Kestrel Hybrid + DLSS FG".into(),
+                "Alternate AER (OFXR)".into(),
             ];
             if nonlinear_available() {
                 modes.push("Nonlinear AFW + DLSS FG (Restart)".into());
@@ -397,6 +414,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "On (Eye-Tracked)".into(),
         ],
         VrRow::ReconstructionFramework => vec!["AFW".into(), "OSR".into()],
+        VrRow::AlternateOutput => VR_ALTERNATE_OUTPUTS.iter().map(|&(label, _, _)| label.into()).collect(),
         VrRow::OfxrMode => vec![
             "Auto (DLSS-FG)".into(),
             "DLSS-FG (Optical Flow)".into(),
@@ -471,7 +489,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "GI Only (No Refl / RT Shadows)".into(),
             "Off (All RT Disabled)".into(),
         ],
-        VrRow::RtPerEye => vec!["Off".into(), "On".into()],
+        VrRow::AerMotionRecovery | VrRow::RtPerEye => vec!["Off".into(), "On".into()],
         VrRow::RtHistoryFix => vec![
             "Off (Game Default)".into(),
             "Reflections Only (Keep GI History)".into(),
@@ -533,12 +551,16 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         }),
         VrRow::StereoMode => {
             if vr::stereo_mode() == 5 && launcher_nonlinear_flag() {
-                8
+                NONLINEAR_INDEX
             } else {
-                (vr::stereo_mode() as usize).min(7)
+                (vr::stereo_mode() as usize).min(ALTERNATE_AER_INDEX)
             }
         }
         VrRow::ReconstructionFramework => vr::reconstruction_framework() as usize,
+        VrRow::AlternateOutput => {
+            let mode = (vr::framegen::alternate_output(), vr::framegen::alternate_hybrid());
+            VR_ALTERNATE_OUTPUTS.iter().position(|&(_, output, hybrid)| (output, hybrid) == mode).unwrap_or(0)
+        }
         VrRow::OfxrMode => (vr::ofxr_mode() as usize).min(4),
         VrRow::NonlinearOuter => launcher_env_i32("nonlinear_outer", 0).clamp(0, 2) as usize,
         VrRow::NonlinearGrid => launcher_env_i32("nonlinear_grid", 0).clamp(0, 1) as usize,
@@ -555,6 +577,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::WristPitch => ((vr::wrist_pitch_deg()+90)/5) as usize,
         VrRow::TrackedHands => vr::tracked_hands() as usize,
         VrRow::FgBackend => nearest_u32(VR_FG_BACKENDS, vr::framegen::backend()),
+        VrRow::OfaResolution if vr::alternate_selected() => nearest_u32(VR_OFA_RESOLUTIONS, vr::framegen::alternate_resolution()),
         VrRow::OfaResolution => nearest_u32(VR_OFA_RESOLUTIONS, vr::framegen::ofa_resolution()),
         VrRow::FgHalfLock if vr::stereo_mode() == 5 => vr::framegen::multiplier().saturating_sub(2) as usize,
         VrRow::FgHalfLock => usize::from(vr::fps_lock_mode() == 2),
@@ -565,6 +588,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::Vrs => (vr::vrs_mode() as usize).min(3),
         VrRow::RayTracing => (vr::rt_mode() as usize).min(3),
         VrRow::RtPerEye => usize::from(vr::rt_per_eye()),
+        VrRow::AerMotionRecovery => usize::from(vr::aer_motion_recovery()),
         VrRow::RtHistoryFix => (vr::rt_history_fix() as usize).min(2),
         VrRow::RtReflHistory => larp_gpu::vr::RT_REFL_HISTORY_STEPS
             .iter()
@@ -691,14 +715,14 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             return;
         }
         VrRow::StereoMode => {
-            if idx == 8 {
+            if idx == NONLINEAR_INDEX {
                 if !nonlinear_available() {
                     return;
                 }
                 vr::set_stereo_mode(5);
                 set_launcher_nonlinear_flag(true);
                 s.menu.note = Some("Nonlinear AFW saved — restart from the launcher to apply.".to_owned());
-            } else {
+            } else if idx <= ALTERNATE_AER_INDEX {
                 if nonlinear_available() {
                     set_launcher_nonlinear_flag(false);
                 }
@@ -743,6 +767,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::HudFollow => vr::set_hud_follow(idx as u32),
         VrRow::CameraPrediction => vr::set_camera_prediction(idx as u32),
         VrRow::AfwNear => vr::set_afw_near(idx as u32),
+        VrRow::AerMotionRecovery => vr::set_aer_motion_recovery(idx != 0),
         VrRow::AfwNearVeh => vr::set_afw_near_veh(idx as u32),
         VrRow::HybridFill => vr::set_hybrid_fill(idx as u32),
         VrRow::HybridReflect => vr::set_hybrid_reflect(idx as u32),
@@ -770,8 +795,22 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             vr::set_tracked_hands(idx as u32);
         }
         VrRow::FgBackend => vr::framegen::set_backend(VR_FG_BACKENDS[idx.min(VR_FG_BACKENDS.len() - 1)]),
-        VrRow::OfaResolution => vr::framegen::set_ofa_resolution(VR_OFA_RESOLUTIONS[idx.min(VR_OFA_RESOLUTIONS.len() - 1)]),
-        VrRow::FgHalfLock if vr::stereo_mode() == 5 => vr::framegen::set_multiplier(idx as u32 + 2),
+        VrRow::AlternateOutput => {
+            let &(_, output, hybrid) = VR_ALTERNATE_OUTPUTS.get(idx).unwrap_or(&VR_ALTERNATE_OUTPUTS[0]);
+            vr::framegen::set_alternate_mode(output, hybrid);
+        }
+        VrRow::OfaResolution => {
+            let resolution = VR_OFA_RESOLUTIONS[idx.min(VR_OFA_RESOLUTIONS.len() - 1)];
+            if vr::alternate_selected() {
+                vr::framegen::set_alternate_resolution(resolution);
+            } else {
+                vr::framegen::set_ofa_resolution(resolution);
+            }
+        }
+        VrRow::FgHalfLock if vr::stereo_mode() == 5 => {
+            vr::framegen::set_multiplier(idx as u32 + 2);
+            if vr::framegen::backend() == 0 { vr::set_fps_lock_mode(idx as u32 + 1); }
+        },
         VrRow::FgHalfLock => vr::set_fps_lock_mode(if idx == 1 { 2 } else { 1 }),
         VrRow::FoveatedDlss => vr::set_foveated_dlss_pct(VR_FOV_DLSS_STEPS[idx.min(VR_FOV_DLSS_STEPS.len() - 1)]),
         VrRow::CheekyPeriphDlaa => vr::set_cheeky_periph_dlaa(idx != 0),
@@ -860,14 +899,21 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::DisplayMode => ("VR Display Mode", "VR (Head Tracked) is default, or choose a room-fixed 3D Screen (Small/Med/Large/IMAX)."),
         VrRow::ConsoleProfile => ("Console Profile", "Switch between Xbox Series X, Xbox Series S (lighter LODs for higher FPS), and PS5 Pro (VR-Tuned: higher textures/water/hair/shadows without heavy RR/RT/BVH)."),
         VrRow::Resolution => ("Resolution", "Output render resolution (takes effect on next start; saved to settings.ini)."),
+        VrRow::StereoMode if larp_gpu::vr::alternate_selected() => ("Stereo Projection", if larp_gpu::vr::framegen::alternate_hybrid() {
+            "Hybrid combines game motion vectors with optical flow."
+        } else {
+            "OFA interpolates the missing view between two renders of the same eye."
+        }),
         VrRow::StereoMode => ("Stereo Projection", "AER alternates eyes. Select AFW or OSR under Reconstruction Framework. FrameGen adds intermediate stereo pairs."),
+        VrRow::AlternateOutput => ("AER Output", "1x fills the missing eye. 2x also inserts an intermediate stereo pair."),
+        VrRow::AerMotionRecovery => ("AER motion recovery", "Recover rejected DLSS motion when nearby pixels agree across both frames. The cabin correction stays independent."),
         VrRow::ReconstructionFramework => ("Reconstruction Framework", "Switch between AFW and OSR during play. Reconstruction history warms up again. FrameGen settings stay the same."),
         VrRow::NonlinearOuter => ("Nonlinear Outer Density", "Restart from launcher. Lower resolution outside the fovea box. Mild (3/4) uses the custom lighting shader; Strong (1/2) & Extreme (1/4) save more pixels."),
         VrRow::NonlinearGrid => ("Nonlinear Grid Layout", "Restart from launcher. Columns warps X only (faster). 2D Grid warps X and Y (9-tile broadcast)."),
         VrRow::NonlinearGaze => ("Nonlinear Gaze Tracking", "Restart from launcher. Shifts the high-res fovea band toward OpenXR eye gaze (up to +/-1/8 screen)."),
         VrRow::OfxrMode => ("Frame Gen / OFXR", "Select frame generation or reprojection for Depth 3D, Synced Stereo and Mono. With a DLSS-FG choice, Depth 3D and Mono generate 2x at FPS Lock 1/2 and 3x at 1/3."),
         VrRow::AdaptiveLod => ("Adaptive LOD", "Adjust grass and small objects to sustain the real frame rate. Uses the headset refresh and FPS divider. Manual graphics overrides win."),
-        VrRow::PacingTrace => ("Pacing diagnostics", "Log OpenXR timing, VR CPU work, RT history counters and OFA submission times."),
+        VrRow::PacingTrace => ("Pacing diagnostics", "Log OpenXR timing, VR CPU work and OFA submission times."),
         VrRow::HudFollow => ("HUD follow", "Move the separate gameplay UI as you turn. Lazy follows large turns smoothly. Room uses the recentered direction."),
         VrRow::CameraPrediction => ("Camera Motion Prediction", "Experimental. Predict game camera movement for Hybrid and PureDark AFW with or without DLSS FG. Disable if you notice edge shimmer."),
         VrRow::AfwNear => ("Disable AFW up close", "PureDark AFW and Kestrel Hybrid. Inside this distance each eye shows its own last real image, turned with the head, instead of a reconstruction. Removes halos and trails around hands and close objects but may add judder to them."),
@@ -902,7 +948,8 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::HandMarkers => ("VR Hand Markers", "Shows a small sphere at each tracked controller and a short pointer on the right hand, so you can see where your hands are."),
         VrRow::MotionControls => ("Controller Aim (LT)", "Hold LT and point your right VR controller to aim: about 0.1 s after LT the gun turns to where the controller points and keeps following it."),
         VrRow::DpadMod => ("D-Pad Modifier", "Choose whether resting on the Right Thumbrest, A+B Touch, or Both activates Left Stick D-Pad + Menu/Recenter."),
-        VrRow::Recenter => ("Recenter VR View", "Set position and forward direction while keeping the horizon level. F8, LB+RB+Y or both grips + Y."),
+        VrRow::Recenter if larp_gpu::vr::level_recenter() => ("Recenter VR View", "Set position and forward direction while keeping the horizon level. F8, LB+RB+Y or both grips + Y."),
+        VrRow::Recenter => ("Recenter VR View", "Resets forward orientation (also D-Pad Modifier + Y or LB+RB+Y)."),
         VrRow::WorldScale => ("World Scale", "Scales stereo IPD separation (1.00x = real-world scale)."),
         VrRow::HudScale => ("VR HUD Scale", "Pulls the title's HUD and F9 overlay inward into the headset sweet spot."),
         VrRow::Sharpening => ("VR Sharpening", "Post-warp contrast-adaptive sharpening strength inside the headset."),
@@ -1027,7 +1074,9 @@ fn picture_page(key: &str) -> usize {
     match key {
         "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white"
         | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
-        | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
+        | "aim_vignette" | "dark_edges" | "lens_flare" | "screen_overlay" | "heat_haze"
+        | "nofilter_vignette" | "nofilter_color" | "nofilter_grain" | "nofilter_lens"
+        | "weather_fix" | "motion_blur" | "motion_blur_limit"
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
         | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
         "left_stick_sensitivity" | "left_stick_curve" | "right_stick_sensitivity" | "right_stick_curve" => CONTROLS_PAGE,
@@ -1565,7 +1614,11 @@ fn act_on_vr(s: &mut State, page: usize, act: u32) {
     } else if act & CONFIRM != 0 {
         if matches!(row, VrRow::Recenter) {
             larp_gpu::vr::recenter();
-            s.menu.note = Some("Recenter requested. Look forward with tracking active.".to_owned());
+            s.menu.note = Some(if larp_gpu::vr::level_recenter() {
+                "Recenter requested. Look forward with tracking active."
+            } else {
+                "VR view recentered."
+            }.to_owned());
         } else {
             s.menu.edit = Some(vr_current_idx(s, row));
         }
@@ -1949,8 +2002,7 @@ fn show_controls(s: &State) {
 
 fn vr_when(item: VrRow) -> (&'static str, Tone) {
     match item {
-        VrRow::Resolution | VrRow::ConsoleProfile | VrRow::RtHistoryFix | VrRow::RtReflHistory
-        | VrRow::RtPerEye => ("restart", Tone::Dim),
+        VrRow::Resolution | VrRow::ConsoleProfile | VrRow::RtHistoryFix | VrRow::RtReflHistory | VrRow::RtPerEye => ("restart", Tone::Dim),
         _ => ("now", Tone::Now),
     }
 }
@@ -1986,11 +2038,7 @@ fn show_vr(s: &State, page: usize) {
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
         // The longest projection label, with edit arrows, needs 35 columns.
-        let value_at = match item {
-            VrRow::StereoMode => 22,
-            VrRow::RtPerEye => 39,
-            _ => VALUE_AT,
-        };
+        let value_at = if matches!(item, VrRow::StereoMode) { 22 } else if matches!(item, VrRow::RtPerEye) { 39 } else { VALUE_AT };
         if let Some(e) = s.menu.edit.filter(|_| selected) {
             let txt = choices.get(e).map(String::as_str).unwrap_or("");
             spans.push(span(value_at, format!("< {txt} >"), Tone::Value));
@@ -2227,7 +2275,9 @@ mod tests {
         ]));
         for key in [
             "gamma", "first_person", "first_person_fov", "depth_of_field", "vignette",
-            "aim_vignette", "dark_edges", "heat_haze", "motion_blur", "motion_blur_limit",
+            "aim_vignette", "dark_edges", "lens_flare", "screen_overlay", "heat_haze",
+            "nofilter_vignette", "nofilter_color", "nofilter_grain", "nofilter_lens",
+            "weather_fix", "motion_blur", "motion_blur_limit",
             "motion_blur_scale", "scaling_mode", "taa", "sync_interval", "rain_fix",
             "panel_scale", "perf_alerts",
         ] {
@@ -2426,6 +2476,19 @@ mod tests {
             assert!(!poll(&mut s, 0, false, &[]));
             assert!(!poll(&mut s, BACK, true, &[0x1b]));
         }
+    }
+
+    #[test]
+    fn vr_back_closes_and_releases_other_input_before_timeout() {
+        let mut s = open_menu();
+        s.menu.page = CONTROLS_PAGE;
+        assert!(poll(&mut s, VR_BACK, false, &[]));
+        assert!(!s.menu.open);
+        assert!(!poll(&mut s, VR_BACK | UP, false, &[]));
+        assert_eq!(s.menu.swallow.as_ref().unwrap().sources, VR_BACK);
+        assert!(!poll(&mut s, UP, false, &[]));
+        assert!(s.menu.swallow.is_none());
+        assert!(!poll(&mut s, VR_BACK, false, &[]));
     }
 
     #[test]
@@ -2723,8 +2786,6 @@ mod tests {
         if std::env::var_os(RESTART).is_some() {
             assert!(vr::active() && vr::osr_selected());
             assert_eq!(vr::stereo_mode(), 2);
-            assert!(larp_gpu::xr::enabled());
-            assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::RtPerEye)));
             assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::AfwNear | VrRow::AfwNearVeh)));
             vr::set_reconstruction_framework(0);
             assert!(!vr::osr_selected());
@@ -2736,6 +2797,8 @@ mod tests {
         let s = guard.as_mut().unwrap();
         s.menu.page = VR_PAGE;
         vr::set_stereo_mode(3);
+        assert_eq!(vr_current_idx(s, VrRow::RtPerEye), 0);
+        vr_apply(s, VrRow::RtPerEye, 1);
         assert_eq!(vr_current_idx(s, VrRow::RtPerEye), 1);
         assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::RtPerEye)));
         assert!(!vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::RtHistoryFix | VrRow::RtReflHistory)));
@@ -2755,14 +2818,13 @@ mod tests {
         assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::OfxrMode)));
         let saved = std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap();
         assert!(saved.contains("stereo_mode = 2\n"));
-        assert!(saved.contains("rt_per_eye = 1\n"));
         assert!(saved.contains("reconstruction_framework = 0\n"));
         assert!(saved.contains("ofxr_mode = 1\n"));
         let rows = vr_rows_for(VR_PAGE);
         assert!(rows.windows(2).any(|w| matches!(w, [VrRow::StereoMode, VrRow::ReconstructionFramework])));
         assert_eq!(vr_choices(s, VrRow::ReconstructionFramework), ["AFW", "OSR"]);
         assert_eq!(vr_when(VrRow::ReconstructionFramework).0, "now");
-        assert_eq!(vr_when(VrRow::RtPerEye).0, "restart");
+        assert_eq!(vr_when(VrRow::RtHistoryFix).0, "restart");
         for action in [DOWN, CONFIRM, RIGHT] { act_on(s, action); }
         assert!(!vr::osr_selected(), "browsing a choice must not switch reconstruction");
         act_on(s, CONFIRM);
@@ -2776,7 +2838,6 @@ mod tests {
         let restart = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
             .env(RESTART, "1")
-            .env_remove("LARP_TITLE_DENOISERS")
             .env("LARP_VR", "1")
             .output().unwrap();
         let stdout = String::from_utf8_lossy(&restart.stdout);
@@ -2840,7 +2901,6 @@ mod tests {
             if mode == 7 {
                 assert_eq!(vr_choices(s, VrRow::FgHalfLock).len(), 2);
             }
-            assert!(!vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::RtPerEye)));
             assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::ReconstructionFramework)));
             assert_eq!(vr_current_idx(s,VrRow::StereoMode),mode);
             assert!(vr::hybrid_selected() && vr::stereo_true() && vr::stereo_aer());
@@ -2853,10 +2913,10 @@ mod tests {
         set_launcher_nonlinear_flag(true);
         vr_apply(s, VrRow::StereoMode, 5);
         assert_eq!(vr_current_idx(s, VrRow::StereoMode), 5);
-        assert_eq!(vr_choices(s, VrRow::StereoMode).len(), 8);
+        assert_eq!(vr_choices(s, VrRow::StereoMode).len(), NONLINEAR_INDEX);
         assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r,
             VrRow::NonlinearOuter | VrRow::NonlinearGrid | VrRow::NonlinearGaze)));
-        vr_apply(s, VrRow::StereoMode, 8);
+        vr_apply(s, VrRow::StereoMode, NONLINEAR_INDEX);
         assert_eq!(vr_current_idx(s, VrRow::StereoMode), 5);
         assert_eq!(launcher_env_i32("nonlinear_renderer", 0), 1);
         assert!(vr::afw_fg_selected() && vr::stereo_aer() && vr::stereo_true());
@@ -2864,7 +2924,7 @@ mod tests {
         assert_eq!(vr_current_idx(s, VrRow::ReconstructionFramework), 1);
         vr_apply(s, VrRow::ReconstructionFramework, 0);
         assert_eq!(vr_current_idx(s, VrRow::StereoMode), 5);
-        assert_eq!(vr_choices(s, VrRow::StereoMode).len(), 8);
+        assert_eq!(vr_choices(s, VrRow::StereoMode).len(), NONLINEAR_INDEX);
         set_launcher_nonlinear_flag(false);
         assert!(std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap().contains("reconstruction_framework = 0\n"));
         assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
@@ -2933,6 +2993,89 @@ mod tests {
         )));
         vr_apply(s, VrRow::StereoMode, 3);
         assert_eq!(vr::ofxr_mode(), 1);
+    }
+
+    #[test]
+    fn alternate_aer_menu_keeps_independent_output_and_resolution_across_restart() {
+        use larp_gpu::vr;
+        use std::{env, fs, process};
+        const CHILD: &str = "LARP_TEST_ALTERNATE_AER_MENU";
+        let Some(root) = env::var_os(CHILD) else {
+            let root = env::temp_dir().join(format!("larp-alternate-aer-{}", process::id()));
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(root.join("larp")).unwrap();
+            fs::write(root.join("larp/vr_settings.ini"),
+                "stereo_mode = 7\nofxr_mode = 2\nfps_lock = 2\nframegen_backend = 1\nframegen_multiplier = 3\n\
+                 ofa_resolution = 50\n").unwrap();
+            for phase in ["legacy", "reload"] {
+                let output = process::Command::new(env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, &root)
+                    .env("LARP_TEST_ALTERNATE_PHASE", phase)
+                    .env("LOCALAPPDATA", &root)
+                    .env("LARP_VR", "1")
+                    .output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed;"),
+                    "{phase}: {stdout}{}", String::from_utf8_lossy(&output.stderr));
+            }
+            fs::remove_dir_all(root).unwrap();
+            return;
+        };
+        assert_eq!(env::var_os("LOCALAPPDATA").unwrap(), root);
+        assert!(vr::active());
+        let mut s = open_menu();
+        s.menu.page = VR_PAGE;
+        let legacy = env::var("LARP_TEST_ALTERNATE_PHASE").unwrap() == "legacy";
+        if legacy {
+            assert_eq!(vr_current_idx(&s, VrRow::StereoMode), 7);
+            assert!(vr::aer_motion_recovery());
+            for mode in 0..=8 {
+                vr::set_stereo_mode(mode);
+                let visible = vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::AerMotionRecovery));
+                assert_eq!(visible, matches!(mode, 2 | 5 | 8), "mode {mode}");
+            }
+            vr::set_stereo_mode(7);
+            assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::AlternateOutput)));
+            s.menu.cursor[VR_PAGE] = vr_rows_for(VR_PAGE).iter().position(|r| matches!(r, VrRow::StereoMode)).unwrap();
+            for action in [CONFIRM, RIGHT, CONFIRM] {
+                act_on_vr(&mut s, VR_PAGE, action);
+            }
+        }
+        assert!(vr::alternate_selected());
+        assert_eq!(vr_current_idx(&s, VrRow::StereoMode), 8);
+        assert_eq!(vr_choices(&s, VrRow::StereoMode)[8], "Alternate AER (OFXR)");
+        assert_eq!(vr_choices(&s, VrRow::AlternateOutput), ["OFA 1x", "OFA 2x", "Hybrid 1x", "Hybrid 2x"]);
+        let rows = vr_rows_for(VR_PAGE);
+        assert!(rows.windows(3).any(|w| matches!(w, [VrRow::StereoMode, VrRow::AlternateOutput, VrRow::OfaResolution])));
+        assert!(!rows.iter().any(|r| matches!(r, VrRow::ReconstructionFramework | VrRow::OfxrMode |
+            VrRow::FgBackend | VrRow::FgHalfLock | VrRow::AfwNear | VrRow::AfwNearVeh | VrRow::HybridReflect)));
+        assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::RtPerEye)));
+        if legacy {
+            assert_eq!(vr_current_idx(&s, VrRow::AlternateOutput), 0);
+            assert_eq!(vr_current_idx(&s, VrRow::OfaResolution), 1);
+            for (idx, output, hybrid) in [(1, 2, false), (2, 1, true), (0, 1, false), (3, 2, true)] {
+                vr_apply(&mut s, VrRow::AlternateOutput, idx);
+                assert_eq!(vr_current_idx(&s, VrRow::AlternateOutput), idx);
+                assert_eq!(vr::framegen::alternate_output(), output);
+                assert_eq!(vr::framegen::alternate_hybrid(), hybrid);
+                assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::OfaResolution)));
+                assert_eq!(vr_current_idx(&s, VrRow::OfaResolution), 1);
+            }
+            vr_apply(&mut s, VrRow::OfaResolution, 0);
+            for idx in [1, 0, 1] {
+                vr_apply(&mut s, VrRow::AerMotionRecovery, idx);
+                assert_eq!(vr_current_idx(&s, VrRow::AerMotionRecovery), idx);
+            }
+        }
+        assert!(vr::aer_motion_recovery());
+        assert_eq!(vr_current_idx(&s, VrRow::AlternateOutput), 3);
+        assert_eq!(vr_current_idx(&s, VrRow::OfaResolution), 0);
+        let saved = fs::read_to_string(std::path::PathBuf::from(root).join("larp/vr_settings.ini")).unwrap();
+        for entry in ["stereo_mode = 8", "alternate_output = 2", "alternate_hybrid = 1", "alternate_resolution = 25",
+            "framegen_multiplier = 3", "ofa_resolution = 50", "ofxr_mode = 2", "aer_motion_recovery = 1"] {
+            assert!(saved.lines().any(|line| line == entry), "missing {entry}");
+        }
     }
 
     #[test]
@@ -3096,6 +3239,61 @@ mod tests {
     }
 
     #[test]
+    fn hdr_fx_controls_persist_and_only_live_groups_change_this_run() {
+        use crate::settings::{
+            NOFILTER_HOOK_OTHER_CODE, NOFILTER_HOOK_PLACED, nofilter_mask, options_for_mode, ours_status,
+            set_nofilter_hook,
+        };
+        use larp_game::settings::NOFILTER_ALL;
+
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-visuals-menu-{}.ini", std::process::id()));
+        let contents = "[picture]\n; keep\nrain_fix = off\n[other]\ncustom = keep\n";
+        std::fs::write(&s.path, contents).unwrap();
+        s.file = file::File::parse(contents);
+        s.opts = options_for_mode(&s.path, &s.file, true);
+        let index = |s: &State, key: &str| s.opts.iter().position(|o| o.def.key == key).unwrap();
+        let startup = ["vignette", "depth_of_field", "aim_vignette", "dark_edges", "lens_flare", "screen_overlay", "weather_fix"];
+        for key in startup {
+            let i = index(&s, key);
+            assert!(!hidden_in_vr(key) && on_page(&s, HDR_FX_PAGE).contains(&i));
+            assert!(matches!(s.opts[i].when(true), When::Start(_)));
+            let choice = Some(usize::from(key == "weather_fix"));
+            change(&mut s, i, choice);
+            assert_eq!(s.opts[i].running, None);
+            assert_eq!(s.opts[i].wanted, choice);
+        }
+        let groups = ["nofilter_vignette", "nofilter_color", "nofilter_grain", "nofilter_lens"];
+        let first = index(&s, groups[0]);
+        set_nofilter_hook(NOFILTER_HOOK_OTHER_CODE);
+        assert!(matches!(s.opts[first].when(true), When::Start(_)));
+        assert!(ours_status(s.opts[first].def).contains("VISE"));
+        set_nofilter_hook(NOFILTER_HOOK_PLACED);
+        for key in groups {
+            let i = index(&s, key);
+            assert!(!hidden_in_vr(key) && on_page(&s, HDR_FX_PAGE).contains(&i));
+            assert_eq!(s.opts[i].when(false), When::Now);
+            change(&mut s, i, Some(1));
+            assert_eq!(s.opts[i].running, Some(1));
+        }
+        assert_eq!(nofilter_mask(), NOFILTER_ALL);
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains("; keep") && saved.contains("rain_fix = off") && saved.contains("custom = keep"));
+        let reread = options_for_mode(&s.path, &file::File::parse(&saved), true);
+        for key in startup.into_iter().chain(groups) {
+            let i = index(&s, key);
+            assert_eq!(reread[i].running, s.opts[i].wanted, "{key}");
+        }
+        for (i, key) in groups.into_iter().enumerate() {
+            let idx = index(&s, key);
+            change(&mut s, idx, None);
+            assert_eq!(nofilter_mask(), NOFILTER_ALL & !((1 << (i + 1)) - 1));
+        }
+        set_nofilter_hook(crate::settings::NOFILTER_HOOK_NONE);
+        std::fs::remove_file(s.path).unwrap();
+    }
+
+    #[test]
     fn rain_fix_changes_live_and_reset_restores_the_launcher_default() {
         let mut s = open_menu();
         s.path = std::env::temp_dir().join(format!("larp-rain-menu-{}.ini", std::process::id()));
@@ -3163,7 +3361,7 @@ mod tests {
     /// panel's rows for it, and each label fits before the value's column.
     #[test]
     fn the_screen_effects_help_fits_the_panel() {
-        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"] {
+        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "lens_flare", "screen_overlay", "heat_haze"] {
             let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
             let about = wrap(def.about, (COLUMNS - 2) as usize);
             assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");

@@ -2,13 +2,15 @@
 //! git.gtahub.st/trustno1/Darner, release v2026.12.04.01). Darner ported it from VIda
 //! (`victory-shader`'s `emit`), the vignette from a VIctory-MTrv0-Ultra build (2026-11-29), per
 //! Darner's notes, and the gradient after ZiZc3's VI-Patch "No Dark Edges". The matchers are
-//! Darner's, shape for shape and constant for constant; its whole-screen overlay strip is not
-//! ported. larp's own additions: a program a code rule by hash applies to ([`super::by_hash`])
+//! Darner's. The full-screen overlay matcher is adapted from finn's FUNK port of Darner
+//! (funkyraptorzz/funk-larp@0104e6e, crates/larp-gpu/src/postfx.rs).
+//! larp's own additions: a program a code rule by hash applies to ([`super::by_hash`])
 //! is left as it is (the rule is keyed by the code as stored, which a strip would change), and
 //! the strips are put back when the translation unwinds.
 //!
 //! The screen effects left out at the settings' request (each kept unless asked): the
-//! composite's vignette (the `F10` `vignette` row, `LARP_VIGNETTE=0`), the screen gradient
+//! composite's vignette (the `F10` `vignette` row, `LARP_VIGNETTE=0`), the full-screen
+//! overlay (`screen_overlay`), the screen gradient
 //! behind the dark screen edges (`dark_edges`, `LARP_DARK_EDGES=0`; in the composite and in the
 //! local-exposure grid's copy of it together), depth of field (`depth_of_field`,
 //! `LARP_DEPTH_OF_FIELD=0`: the circle of confusion each depth of field program works out is
@@ -29,6 +31,7 @@ use crate::native::{HwStage, NativeProgram};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Strips {
     pub vignette: bool,
+    pub overlay: bool,
     pub gradient: bool,
     pub dof: bool,
     pub heat_haze: bool,
@@ -45,6 +48,7 @@ thread_local! {
     static STRIPS: std::cell::Cell<Strips> = const {
         std::cell::Cell::new(Strips {
             vignette: false,
+            overlay: false,
             gradient: false,
             dof: false,
             heat_haze: false,
@@ -109,6 +113,54 @@ fn vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
         ];
         (src.as_slice() == weight).then_some((branch.offset, ALWAYS))
     })
+}
+
+/// The full-screen overlay has a separate zero-weight guard. Keep the
+/// displacement of the original forward branch over the blend.
+fn overlay_branch(native: &NativeProgram) -> Option<(usize, u32)> {
+    if native.stage != HwStage::Ps {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    let (load, d) = insns.iter().enumerate().find_map(|(n, i)| {
+        if i.name() != Some("s_buffer_load_dwordx4") {
+            return None;
+        }
+        match i.fields(native.wave64) {
+            Fields::Smem {
+                data: Some(Operand::Scalar { code, dwords: 4 }),
+                offset: 1152,
+                ..
+            } => Some((n, code)),
+            _ => None,
+        }
+    })?;
+    let weight = [
+        Operand::Scalar {
+            code: d.checked_add(3)?,
+            dwords: 1,
+        },
+        Operand::Const(128),
+    ];
+    let mut after_load = insns[load + 1..].iter();
+    after_load.find(|i| {
+        i.name() == Some("s_cmp_eq_u32")
+            && matches!(i.fields(native.wave64), Fields::Sop { ref src, .. } if src.as_slice() == weight)
+    })?;
+    for i in after_load {
+        match i.name()? {
+            "s_cbranch_scc1" => {
+                let skip = i.words.first()? & 0xffff;
+                let dest = i.offset + 4 * (1 + skip as usize);
+                return ((1..=0x7fff).contains(&skip) && insns.iter().any(|op| op.offset == dest))
+                    .then_some((i.offset, 0xbf82_0000 | skip));
+            }
+            "s_waitcnt" | "s_nop" => {}
+            name if name.starts_with("v_") => {}
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The PostFX composite's screen gradient (the dark screen edges, `LARP_DARK_EDGES=0`,
@@ -493,6 +545,9 @@ fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     if strips.vignette {
         out.extend(vignette_branch(native));
     }
+    if strips.overlay {
+        out.extend(overlay_branch(native));
+    }
     if strips.gradient {
         out.extend(gradient_muls(native).into_iter().flatten());
     }
@@ -557,6 +612,7 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
         |find: &dyn Fn(&NativeProgram) -> bool| programs.iter().filter(|p| !ruled(p)).any(find);
     Strips {
         vignette: asked.vignette && composite && has(&|p| vignette_branch(p).is_some()),
+        overlay: asked.overlay && composite && has(&|p| overlay_branch(p).is_some()),
         gradient: asked.gradient
             && has(&|p| {
                 composite && find_postfx_gradient_muls(p).is_some()
@@ -578,30 +634,40 @@ mod tests {
     const SCC1: u32 = 0xbf85_0000;
     const VIGNETTE: Strips = Strips {
         vignette: true,
+        overlay: false,
         gradient: false,
         dof: false,
         heat_haze: false,
     };
+    const OVERLAY: Strips = Strips {
+        vignette: false,
+        overlay: true,
+        ..VIGNETTE
+    };
     const GRADIENT: Strips = Strips {
         vignette: false,
+        overlay: false,
         gradient: true,
         dof: false,
         heat_haze: false,
     };
     const DOF: Strips = Strips {
         vignette: false,
+        overlay: false,
         gradient: false,
         dof: true,
         heat_haze: false,
     };
     const HEAT_HAZE: Strips = Strips {
         vignette: false,
+        overlay: false,
         gradient: false,
         dof: false,
         heat_haze: true,
     };
     const ALL: Strips = Strips {
         vignette: true,
+        overlay: true,
         gradient: true,
         dof: true,
         heat_haze: true,
@@ -726,7 +792,7 @@ mod tests {
         let mut p = guarded(544, 83);
         let original = p.code.clone();
         apply(&mut p);
-        // (Darner's test asks for its overlay strip here; it is not ported)
+        with_postfx_strips(OVERLAY, || apply(&mut p));
         with_postfx_strips(GRADIENT, || apply(&mut p));
         with_postfx_strips(DOF, || apply(&mut p));
         assert_eq!(p.code, original);
@@ -736,6 +802,41 @@ mod tests {
         assert_eq!(p.code[20..], original[20..]);
         assert_eq!(gfx10::decode(&p.code).unwrap()[3].name(), Some("s_branch"));
         assert!(patches(&guarded(540, 83), VIGNETTE).is_empty());
+    }
+
+    #[test]
+    fn overlay_skips_only_its_own_blend() {
+        let mut p = guarded(1152, 7);
+        assert!(patches(&p, Strips { overlay: false, ..ALL }).is_empty());
+        assert_eq!(patches(&p, ALL), [(16, 0xbf82_0007)]);
+        let before = p.code.clone();
+        with_postfx_strips(OVERLAY, || apply(&mut p));
+        assert_eq!(p.code[..16], before[..16]);
+        assert_eq!(p.code[16..20], 0xbf82_0007_u32.to_le_bytes());
+        assert_eq!(p.code[20..], before[20..]);
+        assert_eq!(gfx10::decode(&p.code).unwrap()[3].name(), Some("s_branch"));
+        assert!(patches(&guarded(1156, 7), OVERLAY).is_empty());
+        let mut wrong_stage = guarded(1152, 7);
+        wrong_stage.stage = HwStage::Cs;
+        assert!(patches(&wrong_stage, OVERLAY).is_empty());
+    }
+
+    #[test]
+    fn overlay_checks_the_compare_and_branch_target() {
+        let mut words = load(10, 8, 1152).to_vec();
+        words.extend([WAIT, 0xbf06_800b, NOP, WAIT, SCC1 | 1, NOP, ENDPGM]);
+        let find = |words: &[u32]| overlay_branch(&program(HwStage::Ps, words));
+        assert_eq!(find(&words), Some((24, 0xbf82_0001)));
+        words[3] = 0xbf06_800a; // s10 rather than the weight in s11
+        assert_eq!(find(&words), None);
+        words[3] = 0xbf06_800b;
+        words[4] = 0xbf06_800a; // overwrites SCC
+        assert_eq!(find(&words), None);
+        words[4] = NOP;
+        for invalid in [0, 3, 0xffff] {
+            words[6] = SCC1 | invalid;
+            assert_eq!(find(&words), None);
+        }
     }
 
     #[test]
@@ -776,7 +877,7 @@ mod tests {
 
     #[test]
     fn nothing_changes_without_a_strip() {
-        for mut p in [guarded(544, 83), composite(), grid(), clamps()] {
+        for mut p in [guarded(544, 83), guarded(1152, 7), composite(), grid(), clamps()] {
             let original = p.code.clone();
             assert!(patches(&p, Strips::default()).is_empty());
             // Neither outside any scope (this thread's default) nor inside one that asks nothing.

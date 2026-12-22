@@ -8,7 +8,7 @@ package="$scratch/Vodka & Games"
 game="$scratch/Title %1/game/game_scarlett_master.exe"
 mkdir -p "$package"/{linux,shader-replace} "$(dirname -- "$game")" "$scratch/bin" "$scratch/Proton"
 cp "$scripts"/{common,run,setup,build}.sh "$package/linux/"
-touch "$package/vodka.exe" "$game" "$scratch/Proton/proton"
+touch "$package/larp.exe" "$game" "$scratch/Proton/proton"
 chmod +x "$scratch/Proton/proton"
 printf shader > "$package/shader-replace/0123456789abcdef.pixel.dxil"
 run=$package/linux/run.sh
@@ -66,7 +66,7 @@ reject() {
 }
 
 reject 'selected runtime changed' env VODKA_EXPECTED_CORE="$scratch/other.exe" bash "$setup" --install-compiler
-reject 'Missing Microsoft shader compiler' env VODKA_EXPECTED_CORE="$package/vodka.exe" bash "$setup" --check
+reject 'Missing Microsoft shader compiler' env VODKA_EXPECTED_CORE="$package/larp.exe" bash "$setup" --check
 [[ ! -e $RECORD.curl ]]
 compiler=$package/d3dcompiler_47.dll
 printf private > "$package/D3DCompiler_47.dll"
@@ -152,7 +152,7 @@ printf shader > "$package/shader-replace/0123456789abcdef.pixel.dxil"
 
 bash "$run" --dry-run 'Title %1' -- --console series-s -- --execute 'literal $HOME'
 mapfile -d '' -t args < "$RECORD"
-[[ ${#args[@]} == 8 && ${args[0]} == "Z:${package//\//\\}\\vodka.exe" && ${args[1]} == run ]]
+[[ ${#args[@]} == 8 && ${args[0]} == "Z:${package//\//\\}\\larp.exe" && ${args[1]} == run ]]
 [[ ${args[2]} == "Z:${game//\//\\}" && ${args[3]} == --console && ${args[4]} == series-s ]]
 [[ ${args[5]} == -- && ${args[6]} == --execute && ${args[7]} == "literal \$HOME" ]]
 grep -Fxq "$LARP_LINUX_DATA" "$RECORD.env"
@@ -171,7 +171,7 @@ check_prepare() {
     local bin_dir=$1 title_dir=$2 mode=$3
     local -a recorded
     mapfile -d '' -t recorded < "$RECORD"
-    [[ ${#recorded[@]} == 5 && ${recorded[0]} == "Z:${bin_dir//\//\\}\\vodka.exe" ]]
+    [[ ${#recorded[@]} == 5 && ${recorded[0]} == "Z:${bin_dir//\//\\}\\larp.exe" ]]
     [[ ${recorded[1]} == prepare-shaders && ${recorded[2]} == "Z:${title_dir//\//\\}" ]]
     [[ ${recorded[3]} == --prepare-mode && ${recorded[4]} == "$mode" ]]
 }
@@ -243,7 +243,7 @@ reject 'Invalid game path' bash "$run" "$game"$'\n'
 reject 'newlines' env LARP_LINUX_DATA="$scratch/data"$'\r' bash "$setup"
 reject 'absolute Linux' env LARP_FSR_PATH=relative bash "$run" --print-env "$game"
 mapfile -d '' -t paths < <(bash "$setup" --print-layout)
-[[ ${paths[0]} == "$package/vodka.exe" && ${paths[1]} == "$package/shader-replace" ]]
+[[ ${paths[0]} == "$package/larp.exe" && ${paths[1]} == "$package/shader-replace" ]]
 env -u LARP_LINUX_DATA -u LARP_LINUX_CACHE -u WINEPREFIX XDG_DATA_HOME=bad XDG_CACHE_HOME=bad \
     bash "$setup" --check > "$scratch/xdg"
 grep -Fxq "Saves: $HOME/.local/share/vodka/data" "$scratch/xdg"
@@ -270,11 +270,18 @@ reject 'outside the checkout' env LARP_LINUX_DATA="$scratch/checkout/saves" bash
 export CARGO_TARGET_DIR="$scratch/custom target"
 bin=$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release
 mkdir -p "$bin" "$package/target"
-mv "$package/vodka.exe" "$compiler" "$bin/"
+mv "$package/larp.exe" "$package/vodka.exe"
+mapfile -d '' -t legacy < <(bash "$setup" --print-layout)
+[[ ${legacy[0]} == "$package/vodka.exe" ]]
+touch "$package/larp.exe"
+mapfile -d '' -t preferred < <(bash "$setup" --print-layout)
+[[ ${preferred[0]} == "$package/larp.exe" ]]
+mv "$package/vodka.exe" "$scratch/legacy.exe"
+mv "$package/larp.exe" "$compiler" "$bin/"
 mv "$package/shader-replace" "$package/target/"
 bash "$run" --config
 mapfile -d '' -t args < "$RECORD"
-[[ ${#args[@]} == 2 && ${args[0]} == "Z:${bin//\//\\}\\vodka.exe" && ${args[1]} == config ]]
+[[ ${#args[@]} == 2 && ${args[0]} == "Z:${bin//\//\\}\\larp.exe" && ${args[1]} == config ]]
 
 export VODKA_RUNNER=wine
 reject 'initialized 64-bit' bash "$setup"

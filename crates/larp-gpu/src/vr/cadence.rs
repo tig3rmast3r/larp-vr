@@ -67,7 +67,8 @@ static SHOWN: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn shown_fps() -> Option<f64> {
     let fps = SHOWN.load(Ordering::Relaxed);
-    (super::afw_fg_selected() && fps != 0).then_some(fps as f64 / 100.0)
+    let active = super::afw_fg_selected() || (super::alternate_selected() && !super::screen_view());
+    (active && fps != 0).then_some(fps as f64 / 100.0)
 }
 
 // Reserve just the refresh after a midpoint for its real endpoint.
@@ -92,7 +93,7 @@ pub(super) struct Meter {
 }
 
 impl Meter {
-    fn sample(&mut self, now: u64, image: Option<(u64, bool)>) -> Option<u32> {
+    fn sample(&mut self, now: u64, image: Option<(u64, bool)>, endpoints_only: bool) -> Option<u32> {
         let Some(image) = image else {
             *self = Self::default();
             return Some(0);
@@ -105,7 +106,7 @@ impl Meter {
         if elapsed < 750 {
             return None;
         }
-        let rate = if self.midpoints > 0 && elapsed < 2000 {
+        let rate = if (endpoints_only || self.midpoints > 0) && elapsed < 2000 {
             (self.distinct as u64 * 100_000 / elapsed) as u32
         } else {
             0
@@ -117,7 +118,10 @@ impl Meter {
     }
 
     pub(super) fn publish(&mut self, now: u64, image: Option<(u64, bool)>) {
-        if let Some(rate) = self.sample(now, image) {
+        // Alternate 1x completes a stereo image on each eye update without
+        // inserting extra pairs. Count actual changes, never the headset ticks.
+        let endpoints_only = super::alternate_selected() && super::framegen::alternate_output() == 1;
+        if let Some(rate) = self.sample(now, image, endpoints_only) {
             SHOWN.store(rate, Ordering::Relaxed);
         }
     }
@@ -237,22 +241,37 @@ mod tests {
     }
 
     #[test]
+    fn alternate_counts_completed_pairs_and_skips_repeated_headset_ticks() {
+        // 30 title presents, 90 headset ticks, two distinct phases only at 2x.
+        for output in [1, 2] {
+            let mut meter = Meter::default();
+            let mut rate = None;
+            for tick in 0..=90 {
+                let extra = output == 2 && tick % 3 == 2;
+                let id = (tick / 3) * 16 + u64::from(extra);
+                rate = meter.sample(tick * 750 / 90, Some((id, extra)), output == 1);
+            }
+            assert_eq!(rate, Some(4000 * output));
+        }
+    }
+
+    #[test]
     fn actual_stereo_pairs_exclude_repeats() {
         let mut meter = Meter::default();
-        assert_eq!(meter.sample(0, Some((0, false))), None);
+        assert_eq!(meter.sample(0, Some((0, false)), false), None);
         for i in 1..=54 {
-            let fps = meter.sample(i * 750 / 54, Some((i.div_ceil(2), i % 2 == 1)));
+            let fps = meter.sample(i * 750 / 54, Some((i.div_ceil(2), i % 2 == 1)), false);
             if i == 54 {
                 assert_eq!(fps, Some(7200));
             }
         }
         for i in 1..=54 {
-            let fps = meter.sample(750 + i * 750 / 54, Some((27 + i.div_ceil(3), i % 3 == 1)));
+            let fps = meter.sample(750 + i * 750 / 54, Some((27 + i.div_ceil(3), i % 3 == 1)), false);
             if i == 54 {
                 assert_eq!(fps, Some(4800));
             }
         }
-        assert_eq!(meter.sample(2250, Some((45, false))), Some(0));
-        assert_eq!(meter.sample(2300, None), Some(0));
+        assert_eq!(meter.sample(2250, Some((45, false)), false), Some(0));
+        assert_eq!(meter.sample(2300, None, false), Some(0));
     }
 }

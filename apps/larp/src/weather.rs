@@ -10,7 +10,7 @@
 //! at runtime from the title's own loaded in-memory `SetEntry` / `CycleEntry` /
 //! `DayPattern` tables — no title data tables or asset strings are embedded.
 //!
-//! Opt-in: the fixes are installed only when `LARP_WEATHER_FIX=1` and this
+//! Opt-in via the profile or LARP_WEATHER_FIX=1, and only if this
 //! build has a weather hook table (`larp_game::hooks::Hooks::weather`). They
 //! are not installed, and no state of theirs is armed, otherwise.
 
@@ -1092,19 +1092,6 @@ extern "system" fn hook_update_dynamic() {
 // Installation
 // ---------------------------------------------------------------------------
 
-/// Whether `LARP_WEATHER_FIX` asks for the fixes: opt-in, only when it is `1`.
-///
-/// The fixes patch a module of the title in memory and arm a season sync and a
-/// watchdog of their own, so they stay off until the user asks for them.
-fn parse_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
-}
-
-fn env_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_enabled(std::env::var("LARP_WEATHER_FIX").ok().as_deref()))
-}
-
 /// Atomically places the 1 byte patch + 10 detours; if ANY site fails to patch
 /// or detour, rolls back every previously placed site and clears its original
 /// trampoline pointer so the title is never left half-patched (review fix on
@@ -1161,8 +1148,8 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
 /// if this build has a weather hook table (`larp_game::hooks::Hooks::weather`).
 /// Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
-    if !env_enabled() {
-        tracing::debug!("weather: not installed (LARP_WEATHER_FIX=1 installs the fixes)");
+    if !larp_hle::settings::weather_fix() {
+        tracing::debug!("weather: disabled in the launch settings");
         return;
     }
     let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {
@@ -1288,20 +1275,7 @@ pub fn install(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AT, AtomicUsize, Ordering, install_all_atomic, parse_enabled};
-
-    /// The fixes are opt-in: unset, and everything but `1`, leaves the title
-    /// exactly as it is.
-    #[test]
-    fn weather_fix_is_opt_in() {
-        assert!(!parse_enabled(None));
-        assert!(!parse_enabled(Some("")));
-        assert!(!parse_enabled(Some("0")));
-        assert!(!parse_enabled(Some("off")));
-        assert!(!parse_enabled(Some("true")));
-        assert!(parse_enabled(Some("1")));
-        assert!(parse_enabled(Some(" 1 ")));
-    }
+    use super::{AT, AtomicUsize, Ordering, install_all_atomic};
 
     /// If any detour fails mid-install, every previously placed patch/detour
     /// must be rolled back verbatim, every trampoline pointer cleared, and `AT`

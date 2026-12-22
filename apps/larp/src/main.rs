@@ -18,6 +18,7 @@ mod run;
 mod shader;
 mod subrender;
 mod shader_manifest;
+mod timecycle;
 mod translate;
 mod weather;
 

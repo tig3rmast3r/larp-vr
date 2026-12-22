@@ -225,9 +225,10 @@ impl Controller {
         in_flight: &mut Vec<DepthSnapshot>,
     ) -> Option<ID3D12Resource> {
         let entry = self.entry?;
+        static CABIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let flags = cabin_flags(
             matches!(entry, Entry::V2(_)),
-            super::in_vehicle(),
+            super::in_vehicle() && *CABIN.get_or_init(|| std::env::var("LARP_OSR_CABIN").as_deref() == Ok("1")),
             super::third_person_active(),
         );
         let cabin_reset = self.cabin_reset(fresh.seq, flags)?;
@@ -412,6 +413,7 @@ mod tests {
             reset: false,
             depth: None,
             motion: None,
+            motion_stamp: None,
             motion_scale: [1.; 2],
             jitter: [0.; 2],
             vectors_jittered: false,
@@ -420,6 +422,7 @@ mod tests {
             far: 100.,
             fov_rad: 1.,
             depth_inverted: true,
+            game_pitch_rad: None,
             cam_mtx: None,
         };
         let mut controller = Controller::default();

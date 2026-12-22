@@ -28,6 +28,7 @@ mod parachute_guard;
 mod detour;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
+pub mod lens_flare;
 mod hooks;
 pub mod prepare;
 mod after;

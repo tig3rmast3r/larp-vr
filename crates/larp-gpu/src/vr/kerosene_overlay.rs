@@ -255,16 +255,19 @@ impl KeroseneOverlayState {
         let mut rc = RECT::default();
         if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
             self.visible = false;
+            super::set_kerosene_menu_open(false);
             return false;
         }
         let w = (rc.right - rc.left).max(0) as u32;
         let h = (rc.bottom - rc.top).max(0) as u32;
         if w < 64 || h < 64 || w > 3840 || h > 2160 {
             self.visible = false;
+            super::set_kerosene_menu_open(false);
             return false;
         }
         if !self.ensure_dib(w, h) {
             self.visible = false;
+            super::set_kerosene_menu_open(false);
             return false;
         }
 
@@ -277,6 +280,7 @@ impl KeroseneOverlayState {
         unsafe { ReleaseDC(None, screen_dc) };
         if mem_dc.0.is_null() {
             self.visible = false;
+            super::set_kerosene_menu_open(false);
             return false;
         }
         let old = unsafe { SelectObject(mem_dc, self.dib_bmp.into()) };
@@ -287,6 +291,7 @@ impl KeroseneOverlayState {
         }
         if !ok {
             self.visible = false;
+            super::set_kerosene_menu_open(false);
             return false;
         }
 

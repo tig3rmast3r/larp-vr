@@ -351,7 +351,11 @@ mod tests {
             unsafe {
                 let mut sdk: Option<ID3D12SDKConfiguration> = None;
                 D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut sdk).unwrap();
-                sdk.unwrap().SetSDKVersion(620, windows::core::s!(".\\D3D12\\")).unwrap();
+                // Non-developer Windows installations can reject process SDK overrides.
+                // Let offline_host validate the system runtime in that case.
+                if let Err(e) = sdk.unwrap().SetSDKVersion(620, windows::core::s!(".\\D3D12\\")) {
+                    eprintln!("Agility override unavailable, testing the system D3D12 runtime: {e}");
+                }
             }
         }
         let device = &crate::host::offline_host().unwrap().device;

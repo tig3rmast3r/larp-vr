@@ -93,6 +93,10 @@ pub enum Target {
     PanelScale,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
+    /// Startup override of dynamic weather and season fixes. Default follows LARP_WEATHER_FIX.
+    WeatherFix,
+    /// One NOFILTER_* bit. On holds this group of timecycle values at neutral.
+    NoFilter(u8),
     /// When the performance advisor shows alerts or its limiter bar
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
@@ -136,7 +140,8 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
-            Target::RainFix => Some("launcher"),
+            Target::RainFix | Target::WeatherFix => Some("launcher"),
+            Target::NoFilter(_) => Some("off"),
             Target::PerfAlerts => Some("auto"),
             Target::StickCurve(_) => Some("linear"),
             Target::DrawScale
@@ -175,12 +180,24 @@ impl Target {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::RainFix
+            | Target::WeatherFix
+            | Target::NoFilter(_)
             | Target::PerfAlerts
             | Target::StickSensitivity(_)
             | Target::StickCurve(_) => false,
         }
     }
 }
+
+/// Native nofilter's groups, the bits of [`Target::NoFilter`] (after
+/// nofilter.luau's four settings): the vignette and screen gradient, the
+/// colour filter, film grain, lens effects.
+pub const NOFILTER_VIGNETTE: u8 = 1 << 0;
+pub const NOFILTER_COLOR: u8 = 1 << 1;
+pub const NOFILTER_GRAIN: u8 = 1 << 2;
+pub const NOFILTER_LENS: u8 = 1 << 3;
+/// Every group.
+pub const NOFILTER_ALL: u8 = NOFILTER_VIGNETTE | NOFILTER_COLOR | NOFILTER_GRAIN | NOFILTER_LENS;
 
 /// One of the title's screen effects the layer can leave out ([`Target::ScreenEffect`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +211,10 @@ pub enum ScreenEffect {
     /// The screen gradient behind the dark screen edges, in the composite and the
     /// local-exposure grid (`larp_gpu::shader_cache`).
     DarkEdges,
+    /// Light-source flares reduced by the photo mode modifier before rendering.
+    LensFlare,
+    /// Full-screen overlay in the scene composite, independent of the HUD.
+    ScreenOverlay,
     /// Heat-haze shimmer distortion in `PS_EarlyComposite_HeatHaze_*` and
     /// `CS_*ApplyDiffusionInScattering_HeatHaze` (`larp_gpu::shader_cache`).
     HeatHaze,
@@ -491,6 +512,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3456x3200", size(3456, 3200)),
             c("3264x3024", size(3264, 3024)),
             c("3072x2848", size(3072, 2848)),
+            c("2880x2672", size(2880, 2672)),
             c("2688x2496", size(2688, 2496)),
             c("2304x2144", size(2304, 2144)),
             c("1920x1776", size(1920, 1776)),
@@ -838,6 +860,66 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_DARK_EDGES"),
     },
     Setting {
+        key: "lens_flare",
+        page: Page::Picture,
+        label: "Lens flare",
+        about: "Experimental, game build 1.0.2.1 only. Off reduces light flares using the photo mode modifier.",
+        target: Target::ScreenEffect(ScreenEffect::LensFlare),
+        choices: SWITCH,
+        when: When::Start("the lens flare modifier is installed before the title runs"),
+        env: Some("LARP_LENS_FLARE"),
+    },
+    Setting {
+        key: "screen_overlay",
+        page: Page::Picture,
+        label: "Screen overlay",
+        about: "Experimental. Off removes the scene overlay from the final composite. HUD and menus stay visible.",
+        target: Target::ScreenEffect(ScreenEffect::ScreenOverlay),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_SCREEN_OVERLAY"),
+    },
+    Setting {
+        key: "nofilter_vignette",
+        page: Page::Picture,
+        label: "No filter: vignette",
+        about: "On neutralizes the timecycle vignette and screen gradients. The final pass has a separate Vignette setting.",
+        target: Target::NoFilter(NOFILTER_VIGNETTE),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NOFILTER_VIGNETTE"),
+    },
+    Setting {
+        key: "nofilter_color",
+        page: Page::Picture,
+        label: "No filter: colour filter",
+        about: "On neutralizes colour temperature and tint.",
+        target: Target::NoFilter(NOFILTER_COLOR),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NOFILTER_COLOR"),
+    },
+    Setting {
+        key: "nofilter_grain",
+        page: Page::Picture,
+        label: "No filter: film grain",
+        about: "On removes timecycle film grain.",
+        target: Target::NoFilter(NOFILTER_GRAIN),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NOFILTER_GRAIN"),
+    },
+    Setting {
+        key: "nofilter_lens",
+        page: Page::Picture,
+        label: "No filter: lens effects",
+        about: "On removes lens distortion and chromatic aberration. Lens flare has a separate setting.",
+        target: Target::NoFilter(NOFILTER_LENS),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NOFILTER_LENS"),
+    },
+    Setting {
         key: "heat_haze",
         page: Page::Picture,
         label: "Heat haze",
@@ -972,6 +1054,16 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x664, Kind::U32),
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "weather_fix",
+        page: Page::Picture,
+        label: "Weather Fix override (F10)",
+        about: "Default follows the launcher. On enables dynamic weather and season fixes at the next start.",
+        target: Target::WeatherFix,
+        choices: SWITCH,
+        when: When::Start("the weather hooks are installed only at startup"),
         env: None,
     },
     Setting {
@@ -1146,6 +1238,15 @@ mod tests {
             }
         }
         lines
+    }
+
+    #[test]
+    fn balanced_plus_vr_preset_round_trips_between_adjacent_sizes() {
+        let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        assert!(def.choices.windows(3).any(|trio| {
+            trio[0].text == "3072x2848" && trio[1].text == "2880x2672" && trio[2].text == "2688x2496"
+        }));
+        assert_eq!(output_choice("2880x2672"), Some((2880, 2672)));
     }
 
     #[test]
@@ -1355,8 +1456,30 @@ mod tests {
     }
 
     #[test]
+    fn visual_controls_have_independent_defaults_and_timing() {
+        let find = |key| SETTINGS.iter().find(|s| s.key == key).expect("missing visual control");
+        let weather = find("weather_fix");
+        assert_eq!(weather.target, Target::WeatherFix);
+        assert_eq!(weather.target.layer_default(), Some("launcher"));
+        assert_eq!(weather.env, None);
+        assert!(matches!(weather.when, When::Start(_)));
+        assert_eq!(NOFILTER_ALL, 0b1111);
+        for (i, key) in ["nofilter_vignette", "nofilter_color", "nofilter_grain", "nofilter_lens"].iter().enumerate() {
+            let s = find(*key);
+            assert_eq!(s.target, Target::NoFilter(1 << i));
+            assert_eq!(s.target.layer_default(), Some("off"));
+            assert_eq!(s.page, Page::Picture);
+            assert_eq!(s.choices, SWITCH);
+            assert!(!s.target.in_block());
+            assert_eq!(s.when, When::Now);
+            assert_eq!(s.env, Some(format!("LARP_{}", key.to_ascii_uppercase()).as_str()));
+            assert!(lines(s.about, 74) <= 2);
+        }
+    }
+
+    #[test]
     fn the_screen_effects_keep_the_titles_look_unless_asked() {
-        let keys = ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"];
+        let keys = ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "lens_flare", "screen_overlay", "heat_haze"];
         for key in keys {
             let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
             assert!(matches!(s.target, Target::ScreenEffect(_)), "{key}");

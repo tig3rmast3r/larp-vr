@@ -1031,6 +1031,22 @@ bool current_history(float2 source_at, float source_z, float2 target_at, bool st
     [branch] if(strict_surface && !surface_quad_agrees(SourceDepth,source_at,source_z,SourceDejitter)) break;
     const int2 t = int2(floor(source_at - SourceDejitter));
     if (any(t < 0) || any(t >= int2(DepthSize))) break;
+#ifdef XRFG_LARP_STILL_EDGE
+    // A 2x2 depth footprint can see the background while its center
+    // motion texel belongs to a nearer silhouette. That vector cannot
+    // locate the background in this eye's preceding image.
+    [branch] if (original_is_adjacent() && source_z < LockedDepth && larp_turn_in_place()) {
+        const float motion_z = SourceDepth.Load(int3(t,0));
+        bool nearer = motion_z > source_z*EdgeRatio+FarDepth && motion_z < LockedDepth;
+#ifdef XRFG_LARP_CABIN
+        nearer = nearer && !cabin_depth(motion_z);
+#endif
+        if (nearer) {
+            LARP_GATE(11u);
+            break;
+        }
+    }
+#endif
     [branch] if(adjacent_local_history(source_at,source_z,strict_surface,color,previous_at)) {
         screen_locked=true;found=true;break;
     }
@@ -1158,6 +1174,12 @@ bool cabin_background_history(int2 c,float2 ndc,out float4 color,out uint word,o
     return found;
 }
 
+void store_stereo(uint2 pixel, float2 at, uint word, float4 color) {
+    g_pick=1;g_pick_at=at;g_pick_word=word;g_pick_tag=TagStereo;
+    WarpedOut[pixel] = color;
+    ResolvedOut[pixel] = (word & ~3u) | TagStereo;
+}
+
 void resolve_pixel(uint3 id, bool map_only = false) {
     g_pick = 0;
     g_subpixel_history = false;
@@ -1215,6 +1237,14 @@ void resolve_pixel(uint3 id, bool map_only = false) {
             }
             float4 aligned = 0; float2 aligned_at = 0; bool aligned_locked=false;
             if ((!fringe || foreground_edge) && current_history(stereo_at, stereo_depth, depth_pixel, fringe, aligned, aligned_at, aligned_locked)) {
+#ifdef XRFG_LARP_STILL_EDGE
+                [branch] if (larp_crossed_contour(stereo_at, stereo_depth, stereo_depth,
+                        ndc, aligned_at, color.rgb, aligned.rgb, fringe, aligned_locked)) {
+                    LARP_GATE(10u);
+                    store_stereo(id.xy, stereo_at, word, color);
+                    return;
+                }
+#endif
                 g_pick=2; g_pick_at=aligned_at;
                 LARP_MARK(8u);
                 g_pick_word=(word&~3u)|(aligned_locked?HistoryLockedBit:0u); g_pick_tag=TagStereo;
@@ -1287,11 +1317,21 @@ void resolve_pixel(uint3 id, bool map_only = false) {
                         g_pick=2;g_pick_at=picked_history_at;g_pick_word=previous_word;g_pick_tag=TagStereo;
                         g_subpixel_history = (Flags & 524288u) != 0 && !fringe && same && !near_attached && !nearer_unseen;
                         g_blended_history = g_subpixel_history && history_weight < 1;
-                        LARP_MARK(32u);
                         [branch] if (g_subpixel_history && !map_only) {
                             previous = sample_subpixel_history(picked_history_at);
                             previous.rgb = lerp(color.rgb, previous.rgb, history_weight);
                         }
+#ifdef XRFG_LARP_STILL_EDGE
+                        [branch] if (larp_crossed_contour(stereo_at, stereo_depth, zh,
+                                ndc, picked_history_at, color.rgb, previous.rgb, fringe, attached)) {
+                            LARP_GATE(10u);
+                            g_subpixel_history = false;
+                            g_blended_history = false;
+                            store_stereo(id.xy, stereo_at, word, color);
+                            return;
+                        }
+#endif
+                        LARP_MARK(32u);
                         WarpedOut[id.xy] = previous;
                         ResolvedOut[id.xy] = (previous_word & ~3u) | TagStereo;
                         return;
@@ -1306,9 +1346,7 @@ void resolve_pixel(uint3 id, bool map_only = false) {
                 WarpedOut[id.xy]=0;ResolvedOut[id.xy]=0;return;
             }
         } else {
-            g_pick=1;g_pick_at=stereo_at;g_pick_word=word;g_pick_tag=TagStereo;
-            WarpedOut[id.xy] = color;
-            ResolvedOut[id.xy] = (word & ~3u) | TagStereo;
+            store_stereo(id.xy, stereo_at, word, color);
             return;
         }
     }

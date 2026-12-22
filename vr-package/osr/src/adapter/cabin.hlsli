@@ -6,6 +6,9 @@ static const uint CabinFlag = 4194304u;
 static const uint CabinWorld = 0x7f800000u;
 static const uint CabinStationary = 0x7f800001u;
 static const uint CabinUnknown = 0x7f800002u;
+// Fitted offsets are bounded by 0.35. Half-float bit 14 of the
+// constant X offset is free, including in the three sentinel words.
+static const uint CabinLocalBit = 0x4000u;
 
 bool cabin_depth(float z) {
     // LockedDepth represents 60 cm in the current world scale. 1.35 m is
@@ -16,6 +19,7 @@ bool cabin_depth(float z) {
 uint cabin_pack(float2 a) { return f32tof16(a.x) | (f32tof16(a.y)<<16u); }
 float2 cabin_coeff(uint i) {
     uint v = SceneState[uint2(i,0)];
+    if(i==5u) v &= ~CabinLocalBit;
     return float2(f16tof32(v & 65535u), f16tof32(v >> 16u));
 }
 float2 cabin_uv(float4 q) { return q.xy/q.w * float2(.5,-.5)+.5; }
@@ -25,11 +29,16 @@ float2 cabin_uv(float4 q) { return q.xy/q.w * float2(.5,-.5)+.5; }
 // motion as their visible neighbours when steering and looking around.
 groupshared float4 CabA[64], CabB[64], CabC[64], CabD[64], CabE[64];
 groupshared uint2 CabVotes[64];
+groupshared float2 CabEnergy[64];
+groupshared float4 CabLocalX[64], CabLocalY[64];
+groupshared uint CabLocal;
 groupshared float2 CabPrior[4];
 groupshared float CabSupport;
 void cabin_fit(uint lane, bool refine) {
     float4 a=0,b=0,c=0,d=0,e=0;
     uint2 votes=0;
+    float2 energy=0;
+    float4 localX=0,localY=0;
     const float2 size=float2(DepthSize);
     const uint count=(!refine || CabSupport>0) ? 576u : 0u;
     [loop] for(uint i=lane;i<count;i+=64) {
@@ -54,13 +63,26 @@ void cabin_fit(uint lane, bool refine) {
         if(!all(isfinite(ray))||ray.w<=1e-6)continue;
         votes.x+=uint(world.w>1e-6 && length(cabin_uv(world)*size-at)<1.25);
         votes.y+=uint(length(dst*size-at)<1.25);
-        const float2 residual=cabin_uv(ray)-at/size;
+        // The driver can be looking straight ahead while the vehicle
+        // turns. Compare the observed motion in cabin coordinates with
+        // the residual after undoing the full world-camera rotation.
+        const float2 localMotion=dst-at/size;
+        const float2 rotated=cabin_uv(ray)-at/size;
+        const float2 dl=localMotion*size, dr=rotated*size;
+        energy+=float2(dot(dl,dl),dot(dr,dr));
+        const float2 residual=(refine && CabLocal!=0) ? localMotion : rotated;
         const float4 w=float4(1,at/size-.5,clamp(old/LockedDepth,0,4)-1);
         float weight=1;
         if(refine) {
             // A hand crossing the wheel should not move the dashboard.
             const float2 err=(CabPrior[0]+w.y*CabPrior[1]+w.z*CabPrior[2]+w.w*CabPrior[3]-residual)*size;
             weight=rcp(1+dot(err,err)/16);
+        }
+        // Both candidate fits share a normal matrix on the first pass.
+        // Only the winning fit needs the second, robust weighting pass.
+        if(!refine) {
+            localX+=w*localMotion.x;
+            localY+=w*localMotion.y;
         }
         float4 v=w*weight;
         // Upper triangle of the normal matrix. The unused entries below
@@ -71,10 +93,20 @@ void cabin_fit(uint lane, bool refine) {
         d+=float4(v.w*residual,0,v.w*w.w);
         e+=float4(residual.xx,residual.yy)*v.xyxy;
     }
+    if(!refine) {
+        CabEnergy[lane]=energy;
+        CabLocalX[lane]=localX;
+        CabLocalY[lane]=localY;
+    }
     CabA[lane]=a;CabB[lane]=b;CabC[lane]=c;CabD[lane]=d;CabE[lane]=e;CabVotes[lane]=votes;
     GroupMemoryBarrierWithGroupSync();
     [unroll] for(uint j=32;j>0;j>>=1) {
         if(lane<j) {
+            if(!refine) {
+                CabEnergy[lane]+=CabEnergy[lane+j];
+                CabLocalX[lane]+=CabLocalX[lane+j];
+                CabLocalY[lane]+=CabLocalY[lane+j];
+            }
             CabA[lane]+=CabA[lane+j];CabB[lane]+=CabB[lane+j];
             CabC[lane]+=CabC[lane+j];CabD[lane]+=CabD[lane+j];
             CabE[lane]+=CabE[lane+j];CabVotes[lane]+=CabVotes[lane+j];
@@ -95,6 +127,24 @@ void cabin_fit(uint lane, bool refine) {
                 float2 rhs0=e.xz, rhs1=e.yw;
                 float2 rhs2=float2(b.x,c.x);
                 float2 rhs3=d.xy;
+                if(!refine) {
+                    // A small coherent shift may be larger than the apparent
+                    // rotation at screen centre. Compare spatial variation
+                    // after subtracting the mean shift in each reference frame.
+                    const float4 x=CabLocalX[0], y=CabLocalY[0];
+                    const float2 meanLocal=float2(x.x,y.x)*size/a.x;
+                    const float2 meanRotated=rhs0*size/a.x;
+                    const float2 variance=max(0,CabEnergy[0]/a.x-
+                        float2(dot(meanLocal,meanLocal),dot(meanRotated,meanRotated)));
+                    // Prefer the known camera rotation on a subpixel tie.
+                    if(variance.x+.01<variance.y) {
+                        CabLocal=1;
+                        rhs0=float2(x.x,y.x);
+                        rhs1=float2(x.y,y.y);
+                        rhs2=float2(x.z,y.z);
+                        rhs3=float2(x.w,y.w);
+                    }
+                }
                 float3 r1=b.yzw-a.y*a.yzw/a.x; r1.x+=ridge;
                 float2 r2=c.zw-a.z*a.zw/a.x; r2.x+=ridge;
                 float r3=d.w-a.w*a.w/a.x+ridge;
@@ -110,7 +160,7 @@ void cabin_fit(uint lane, bool refine) {
                         CabPrior[0]=k0;CabPrior[1]=k1;CabPrior[2]=k2;CabPrior[3]=k3;
                         CabSupport=a.x;
                     } else {
-                        mode=cabin_pack(k0);
+                        mode=cabin_pack(k0) | (CabLocal!=0 ? CabinLocalBit : 0u);
                         SceneState[uint2(6,0)]=cabin_pack(k1);
                         SceneState[uint2(7,0)]=cabin_pack(k2);
                         SceneState[uint2(8,0)]=cabin_pack(k3);
@@ -123,7 +173,7 @@ void cabin_fit(uint lane, bool refine) {
 }
 
 void cabin_measure(uint lane) {
-    if(lane==0) CabSupport=0;
+    if(lane==0) { CabSupport=0; CabLocal=0; }
     GroupMemoryBarrierWithGroupSync();
     cabin_fit(lane,false);
     GroupMemoryBarrierWithGroupSync();
@@ -139,7 +189,8 @@ bool cabin_landing(float2 origin, float z, out float2 now, out bool attached) {
         const float2 uv=origin/float2(DepthSize);
         const float2 correction=cabin_coeff(5)+(uv.x-.5)*cabin_coeff(6)+(uv.y-.5)*cabin_coeff(7)
             +(min(z/LockedDepth,4)-1)*cabin_coeff(8);
-        const float4 ray=mul(float4((uv+correction-.5)*float2(2,-2),0,1),Forward);
+        float4 ray=float4((uv+correction-.5)*float2(2,-2),0,1);
+        if((mode & CabinLocalBit)==0) ray=mul(ray,Forward);
         now=cabin_uv(ray)*float2(DepthSize);
         valid=all(isfinite(ray))&&ray.w>1e-6&&all(abs(now-origin)<.45*float2(DepthSize));
     }

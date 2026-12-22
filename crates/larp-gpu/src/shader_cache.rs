@@ -600,11 +600,12 @@ fn translation(container: &[u8], variant: Variant) -> Result<HostShader, String>
 }
 
 /// Whether each screen effect is kept, as the settings asked ([`ask_depth_of_field`],
-/// [`ask_vignette`], [`ask_dark_edges`], [`ask_heat_haze`]); kept unless asked otherwise.
+/// [`ask_vignette`], [`ask_dark_edges`], [`ask_heat_haze`], [`ask_screen_overlay`]); kept unless asked otherwise.
 static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
 static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
 static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
 static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+static KEEP_SCREEN_OVERLAY: AtomicBool = AtomicBool::new(true);
 
 /// The screen effects left out, as they were asked at the first translation ([`postfx_asked`]).
 static ASKED: OnceLock<Strips> = OnceLock::new();
@@ -637,6 +638,12 @@ pub fn ask_heat_haze(kept: bool) {
     ask(&KEEP_HEAT_HAZE, kept, "heat_haze", |s| s.heat_haze);
 }
 
+/// Keeps the final composite's full-screen overlay or skips its blend.
+/// As with [`ask_vignette`], the setting is read once before translation.
+pub fn ask_screen_overlay(kept: bool) {
+    ask(&KEEP_SCREEN_OVERLAY, kept, "screen_overlay", |s| s.overlay);
+}
+
 fn ask(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
     keep.store(kept, Ordering::Relaxed);
     if let Some(&asked) = ASKED.get()
@@ -651,9 +658,10 @@ fn ask(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
 }
 
 /// The strips for the screen effects kept or not.
-fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: bool) -> Strips {
+fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: bool, overlay: bool) -> Strips {
     Strips {
         vignette: !vignette,
+        overlay: !overlay,
         gradient: !dark_edges,
         dof: !depth_of_field,
         heat_haze: !heat_haze,
@@ -672,6 +680,7 @@ pub(crate) fn postfx_asked() -> Strips {
             KEEP_VIGNETTE.load(Ordering::Relaxed),
             KEEP_DARK_EDGES.load(Ordering::Relaxed),
             KEEP_HEAT_HAZE.load(Ordering::Relaxed),
+            KEEP_SCREEN_OVERLAY.load(Ordering::Relaxed),
         );
         if asked.any() {
             tracing::info!(
@@ -679,9 +688,8 @@ pub(crate) fn postfx_asked() -> Strips {
                 vignette = !asked.vignette,
                 dark_edges = !asked.gradient,
                 heat_haze = !asked.heat_haze,
-                "screen effects left out (F10 depth_of_field / vignette / dark_edges / heat_haze, \
-                 LARP_DEPTH_OF_FIELD / LARP_VIGNETTE / LARP_DARK_EDGES / LARP_HEAT_HAZE = 0): \
-                 the programs they change are translated without them"
+                screen_overlay = !asked.overlay,
+                "screen effects: only matching programs are translated without disabled effects"
             );
         }
         asked
@@ -699,6 +707,17 @@ pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
     larp_shader::emit::postfx_strips_for(container, asked)
 }
 
+/// Both cache layers use the same flags. Keep the existing four bytes for
+/// every previous combination and use a spare bit for the optional overlay.
+pub(crate) fn postfx_flags(strips: Strips) -> [u8; 4] {
+    [
+        u8::from(strips.vignette) | (u8::from(strips.overlay) << 1),
+        u8::from(strips.gradient),
+        u8::from(strips.dof),
+        u8::from(strips.heat_haze),
+    ]
+}
+
 /// The key part of a program's rules by hash (`larp_shader::emit::rules_for`), with the screen
 /// effects left out of it: `rules` unchanged when none is, so every other program keeps its
 /// entry, whatever the options; else a digest of its own for each set of them, so a
@@ -710,12 +729,7 @@ fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&rules);
     hasher.update(b"postfx strips");
-    hasher.update(&[
-        u8::from(strips.vignette),
-        u8::from(strips.gradient),
-        u8::from(strips.dof),
-        u8::from(strips.heat_haze),
-    ]);
+    hasher.update(&postfx_flags(strips));
     *hasher.finalize().as_bytes()
 }
 
@@ -1773,6 +1787,7 @@ mod tests {
         assert_eq!(postfx_key([0; 32], none), [0; 32]);
         let keys = [
             postfx_key([7; 32], Strips { vignette: true, ..none }),
+            postfx_key([7; 32], Strips { overlay: true, ..none }),
             postfx_key([7; 32], Strips { gradient: true, ..none }),
             postfx_key([7; 32], Strips { dof: true, ..none }),
             postfx_key(
@@ -1797,6 +1812,7 @@ mod tests {
                     gradient: true,
                     dof: true,
                     heat_haze: true,
+                    overlay: true,
                 },
             ),
         ];
@@ -1812,27 +1828,41 @@ mod tests {
     fn each_effect_left_out_is_its_own_strip() {
         let none = Strips::default();
         // Every effect kept, as by default: nothing is left out.
-        assert_eq!(strips_of(true, true, true, true), none);
-        assert!(!strips_of(true, true, true, true).any());
-        assert_eq!(strips_of(false, true, true, true), Strips { dof: true, ..none });
-        assert_eq!(strips_of(true, false, true, true), Strips { vignette: true, ..none });
-        assert_eq!(strips_of(true, true, false, true), Strips { gradient: true, ..none });
+        assert_eq!(strips_of(true, true, true, true, true), none);
+        assert!(!strips_of(true, true, true, true, true).any());
+        assert_eq!(strips_of(false, true, true, true, true), Strips { dof: true, ..none });
+        assert_eq!(strips_of(true, false, true, true, true), Strips { vignette: true, ..none });
+        assert_eq!(strips_of(true, true, false, true, true), Strips { gradient: true, ..none });
+        assert_eq!(strips_of(true, true, true, true, false), Strips { overlay: true, ..none });
         assert_eq!(
-            strips_of(true, true, true, false),
+            strips_of(true, true, true, false, true),
             Strips {
                 heat_haze: true,
                 ..none
             }
         );
         assert_eq!(
-            strips_of(false, false, false, false),
+            strips_of(false, false, false, false, false),
             Strips {
                 vignette: true,
                 gradient: true,
                 dof: true,
-                heat_haze: true
+                heat_haze: true,
+                overlay: true,
             }
         );
+    }
+
+    #[test]
+    fn screen_overlay_preserves_every_previous_postfx_key() {
+        let mut keys = std::collections::HashSet::new();
+        for mask in 0..16 {
+            let strips = strips_of(mask & 4 == 0, mask & 1 == 0, mask & 2 == 0, mask & 8 == 0, true);
+            let old = [strips.vignette, strips.gradient, strips.dof, strips.heat_haze].map(u8::from);
+            assert_eq!(postfx_flags(strips), old);
+            assert!(keys.insert(postfx_key([7; 32], strips)));
+            assert!(keys.insert(postfx_key([7; 32], Strips { overlay: true, ..strips })));
+        }
     }
 
     #[test]
@@ -1973,12 +2003,13 @@ mod tests {
     #[test]
     fn source_basis_with_any_postfx_strip() {
         let (s, t) = matched_fixture();
-        for mask in 1..16 {
+        for mask in 1..32 {
             let strips = Strips {
                 dof: mask & 1 != 0,
                 gradient: mask & 2 != 0,
                 vignette: mask & 4 != 0,
                 heat_haze: mask & 8 != 0,
+                overlay: mask & 16 != 0,
             };
             assert_eq!(
                 basis(&s, Some(&t), b"container", Variant::Base, strips),

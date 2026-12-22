@@ -231,7 +231,7 @@ fn vr_headroom_bytes(system: u64, vr_active: bool, afw_or_fg: bool) -> u64 {
 pub(crate) fn fresh_figures() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
     let vr_active = crate::vr::active();
-    let afw_or_fg = vr_active && (crate::vr::afw_fg_selected() || crate::vr::afw_enabled());
+    let afw_or_fg = vr_active && (crate::vr::afw_fg_selected() || crate::vr::afw_enabled() || crate::vr::alternate_selected());
     crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| {
         let vr_cap = system.saturating_sub(vr_headroom_bytes(system, vr_active, afw_or_fg));
         Figures {

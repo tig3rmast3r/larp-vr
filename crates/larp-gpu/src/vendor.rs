@@ -5,6 +5,11 @@ use std::sync::{LazyLock, OnceLock};
 
 use larp_shader::emit;
 
+/// The OpenXR bridge must never initialize on a native Windows host.
+pub(crate) fn supports_proton_xr() -> bool {
+    crate::host::on_wine()
+}
+
 pub(crate) const AMD: u32 = 0x1002;
 pub(crate) const NVIDIA: u32 = 0x10de;
 const INTEL: u32 = 0x8086;

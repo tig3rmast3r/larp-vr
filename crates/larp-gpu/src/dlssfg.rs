@@ -297,9 +297,9 @@ fn unavailable_status(why: &str) -> String {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
-    if crate::vr::active() && crate::vr::afw_fg_selected() {
+    if crate::vr::active() {
         if let Some(status) = crate::vr::framegen::status() { return status; }
-        return afw::status().into();
+        if crate::vr::afw_fg_selected() { return afw::status().into(); }
     }
     if crate::vr::active() && !crate::vr::ofxr_allow_dlssfg() && ASKED.load(Relaxed) != 0 {
         return "off (disabled by VR Frame Gen / OFXR mode)".into();
@@ -404,7 +404,14 @@ pub(crate) fn dlss_wanted() -> bool {
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
-/// Used only by the isolated F9 overlay test process.
+/// Only in a child test process, without loading the driver or game.
+#[cfg(test)]
+pub(crate) fn simulate_native_dlss_offer() {
+    OFFERED[Generator::Dlss.index()].set(Ok(2)).unwrap();
+    ask_generator(Some(1));
+}
+
+/// Used only by isolated VR and F9 test processes.
 #[cfg(test)]
 pub(crate) fn simulate_dlss_2x(enabled: bool) {
     GENERATED_EACH.store(u32::from(enabled), Relaxed);
@@ -848,7 +855,8 @@ fn guide_transitions(
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    dispatched_with_crop(list, title_list, d, false);
+    let flat = crate::vr::alternate_selected() && crate::vr::screen_view();
+    dispatched_with_crop(list, title_list, d, false, flat, None);
 }
 
 static CROP_KEPT: AtomicU64 = AtomicU64::new(0);
@@ -863,8 +871,82 @@ fn reset_vr_guides(reset: bool, crop_only: bool, afw: bool) -> bool {
     reset && !(afw && crop_only)
 }
 
-pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispatched, crop_only: bool) {
+// A raw AER field points at the opposite eye. Only DLSS-SR's corrected
+// field spans the two real renders of this eye. Copy it now, before the
+// reusable SR ring can be overwritten, and leave the source in its SR state.
+fn copy_alternate_motion(list: &HostList, d: &Dispatched) -> Option<Arc<ID3D12Resource>> {
+    let vectors = d.host_vectors.as_ref()?;
+    let host = crate::host::host()?;
+    if !crate::vr::valid_afw_vectors(vectors, d.render) {
+        return None;
+    }
+    list.flush_pending_barriers();
+    // SAFETY: stereo_mvec::fix finished in INPUT_REST on this same list.
+    // The SR dispatch keeps the source alive until that list retires.
+    unsafe {
+        list.list.ResourceBarrier(&[transition(vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+    }
+    let copy = crate::vr::record_vr_copy(&host.device, &list.list, vectors, true);
+    // SAFETY: restore even on allocation failure or when the pool is full.
+    unsafe {
+        list.list.ResourceBarrier(&[transition(vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, INPUT_REST)]);
+    }
+    let copy = copy?;
+    list.hold(Box::new(copy.clone()));
+    Some(copy)
+}
+
+fn alternate_snapshot(
+    d: &Dispatched,
+    crop_only: bool,
+    same_eye: bool,
+    copy: impl FnOnce() -> Option<Arc<ID3D12Resource>>,
+) -> crate::vr::DepthSnapshot {
+    let reset = d.reset && !crop_only;
+    let motion = if same_eye && !reset && !d.vectors_at_output && !d.vectors_jittered
+        && d.vectors_scale.iter().all(|s| s.is_finite())
+        && d.jitter.iter().all(|j| j.is_finite() && j.abs() <= 1.0)
+    {
+        copy()
+    } else {
+        None
+    };
+    crate::vr::DepthSnapshot {
+        reset, depth: None, motion, motion_stamp: None,
+        // CS_FixLeft writes resolved motion in render pixels divided by
+        // this scale. Jitter affects only the lookup on the render grid.
+        motion_scale: d.vectors_scale.map(|s| if s == 0.0 { 1.0 } else { s }),
+        jitter: d.jitter, vectors_jittered: d.vectors_jittered, render: d.render,
+        near: d.planes[0].min(d.planes[1]), far: d.planes[0].max(d.planes[1]),
+        fov_rad: d.fov, depth_inverted: d.depth_inverted, game_pitch_rad: None, cam_mtx: None, seq: 0,
+    }
+}
+
+pub(crate) struct AlternateGuide {
+    pub stamp: crate::vr::MotionStamp,
+    pub cabin: Option<Arc<ID3D12Resource>>,
+}
+
+pub(crate) fn dispatched_with_crop(
+    list: &HostList, title_list: This, d: &Dispatched, crop_only: bool,
+    alternate_flat: bool, same_eye_guide: Option<AlternateGuide>,
+) {
     let vr_needs_depth = crate::vr::active() && crate::vr::needs_depth_copy();
+    // Preserve the eye and pose stamped on this exact render, even when
+    // recording is deferred or no usable same-eye motion was available.
+    if alternate_flat {
+        // Use the route sampled when this upscale began. Drop the stamp
+        // in submission order even if tracking resumes during recording.
+        stage_vr_guide(title_list, None);
+    } else if !vr_needs_depth && crate::vr::active() && crate::vr::alternate_selected() {
+        let stamp = same_eye_guide.as_ref().map(|g| g.stamp);
+        let use_motion = stamp.and_then(|s| s.middle).is_some() && crate::vr::framegen::alternate_hybrid();
+        let mut snapshot = alternate_snapshot(d, crop_only, use_motion, || {
+            same_eye_guide.and_then(|g| g.cabin).or_else(|| copy_alternate_motion(list, d))
+        });
+        snapshot.motion_stamp = stamp;
+        stage_vr_guide(title_list, Some(snapshot));
+    }
     let epoch = capture_epoch();
     if epoch.is_none() && !vr_needs_depth {
         return;
@@ -917,6 +999,11 @@ pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispat
             let cam = current_camera();
             let near = d.planes[0].min(d.planes[1]);
             let far = d.planes[0].max(d.planes[1]);
+            let game_pitch_rad = cam.and_then(|c| {
+                let fwd_up = c.matrix[1][2];
+                let p = fwd_up.clamp(-1.0, 1.0).asin();
+                p.is_finite().then_some(p)
+            });
             // Raw AER vectors map current pixels to the previous (opposite) eye.
             let afw = crate::vr::afw_enabled();
             let pd = afw && crate::vr::pd_fg_selected();
@@ -943,7 +1030,7 @@ pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispat
             }
             let snapshot = crate::vr::DepthSnapshot {
                 reset: guide_reset,
-                motion,
+                motion, motion_stamp: None,
                 jitter: d.jitter.map(|j| if j.is_finite() { j.clamp(-1.0, 1.0) } else { 0.0 }),
                 vectors_jittered: d.vectors_jittered,
                 motion_scale: d.vectors_scale.map(|s| if s == 0.0 { 1.0 } else { s }),
@@ -953,6 +1040,7 @@ pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispat
                 far,
                 fov_rad: d.fov,
                 depth_inverted: d.depth_inverted,
+                game_pitch_rad,
                 cam_mtx: cam.map(|c| c.matrix),
                 seq: 0,
             };
@@ -2469,7 +2557,9 @@ pub(crate) fn present(
     };
     let lock_period = crate::vr::fps_lock_period();
     if let Some(period) = lock_period
-        && crate::vr::pd_fg_selected() && crate::vr::framegen::backend() != 0 && !crate::vr::screen_view()
+        && !crate::vr::screen_view()
+        && (crate::vr::alternate_selected()
+            || crate::vr::pd_fg_selected() && crate::vr::framegen::backend() != 0)
     {
         // A late optical worker may complete several xrWaitFrame calls close
         // together. Its wakeups alone cannot limit the real frame rate.
@@ -2617,7 +2707,9 @@ pub(crate) fn present(
         return aside(p, failed);
     }
     let vr_true = crate::vr::active() && crate::vr::stereo_true();
-    let eye = if vr_true { (view.near.to_bits() & 1) as usize } else { 0 };
+    // The alternate mode only runs this generator for a single flat
+    // stream. An untagged near plane must not split that stream in two.
+    let eye = if vr_true && !crate::vr::alternate_selected() { (view.near.to_bits() & 1) as usize } else { 0 };
     let eye_opt = vr_true.then_some(eye);
     let Some(pictures) = p.pictures_for(eye, size, format, each as usize, over) else {
         give_up(generator, format_args!("no textures for the generated frames"));
@@ -3943,6 +4035,47 @@ mod tests {
         record(&mut pending, a, None);
         record(&mut pending, b, Some(false));
         assert_eq!(present(&mut pending, &[b, a]), None);
+    }
+
+    #[test]
+    fn alternate_preserves_stamped_optical_fallback_when_motion_cannot_be_used() {
+        let near = f32::from_bits((0.05_f32.to_bits() & !0x7f) | 0x55);
+        let mut d = super::Dispatched {
+            depth: std::ptr::null(), vectors: std::ptr::null(), host_vectors: None,
+            render: [960, 540], upscale: [1920, 1080],
+            vectors_scale: [0.0, -540.0], jitter: [0.25, -0.5], reset: false,
+            planes: [1000.0, near], fov: 1.4, depth_inverted: true,
+            vectors_jittered: false, vectors_at_output: false,
+        };
+        let skipped = |d: &super::Dispatched, corrected| {
+            let snap = super::alternate_snapshot(d, false, corrected, || panic!("unexpected copy"));
+            assert!(snap.depth.is_none() && snap.motion.is_none());
+            assert_eq!(snap.near.to_bits(), near.to_bits());
+            assert_eq!((snap.reset, snap.fov_rad), (d.reset, d.fov));
+        };
+        skipped(&d, false); // optical-only, stale or missing same-eye field
+        d.reset = true;
+        skipped(&d, true);
+        // A crop-only reset may keep a valid guide. Simulate an exhausted
+        // copy pool and check that the optical path still gets the stamp.
+        let mut attempted = false;
+        let snap = super::alternate_snapshot(&d, true, true, || { attempted = true; None });
+        assert!(attempted && !snap.reset && snap.motion.is_none() && snap.depth.is_none());
+        assert_eq!(snap.near.to_bits(), near.to_bits());
+        assert_eq!(snap.motion_scale, [1.0, -540.0]);
+        assert_eq!(snap.jitter, d.jitter);
+        d.reset = false;
+        d.vectors_jittered = true;
+        skipped(&d, true);
+        d.vectors_jittered = false;
+        d.vectors_at_output = true;
+        skipped(&d, true);
+        d.vectors_at_output = false;
+        d.vectors_scale[1] = f32::NAN;
+        skipped(&d, true);
+        d.vectors_scale[1] = 1.0;
+        d.jitter[0] = f32::INFINITY;
+        skipped(&d, true);
     }
 
     #[test]

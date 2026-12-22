@@ -39,7 +39,7 @@ guide_test.exe --submit
 popd
 ```
 
-This compiles ten compute shaders, embeds them in `ofxr_osr.dll`, builds `guide_test.exe` and runs it twice. The fixture uses Microsoft's software adapter for guide validation and for D3D12 command submission. The second run exercises the two ABI versions, sequence gaps, replay and vehicle camera changes. The test uses synthetic inputs and needs no headset or game files.
+This compiles ten compute shaders, embeds them in `ofxr_osr.dll`, builds `guide_test.exe` and runs it twice. The fixture uses Microsoft's software adapter for guide validation and for D3D12 command submission. The second run exercises the two ABI versions, sequence gaps, replay and vehicle camera changes. The test uses synthetic inputs and needs no headset or game files. Run `guide_test.exe --hardware` separately to exercise the same submissions on the default D3D12 adapter.
 
 A successful build writes the DLL and a neutral `RealVR.ini` in the output directory. For a package update place the tested DLL in the parent `vr-package/osr` folder before building the host. Keep the existing neutral configuration there. The application requires both files next to its executable. Generated headers, object files and test binaries stay outside the source tree. No OFXR installation, prebuilt library or external AFW renderer is required to build or load OSR.
 
@@ -48,7 +48,7 @@ A successful build writes the DLL and a neutral `RealVR.ini` in the output direc
 - [ABI](adapter/abi.h), [adapter](adapter/adapter.cpp) and [fixture](adapter/guide_test.cpp) define the host contract.
 - [Guide conversion](adapter/guide.hpp) checks continuity, binds the two earlier samples and converts the host camera convention.
 - [Renderer](d3d12/osr_renderer.cpp) and [warp pass](d3d12/osr_full_warp_pass.hpp) submit the [reconstruction shaders](d3d12/osr_full_warp.hlsl).
-- [Stationary edges](adapter/still_edge.hlsli), [moving silhouettes](adapter/moved_fill.hlsli) and [first-person cabins](adapter/cabin.hlsli) extend the full-resolution pass.
+- [Stationary edges](adapter/still_edge.hlsli), [moving silhouettes](adapter/moved_fill.hlsli) and [first-person cabins](adapter/cabin.hlsli) extend the full-resolution pass. During turns the cabin fit compares direct motion within the vehicle against motion after camera rotation. A direct fit keeps the missing part of the dashboard aligned with visible surfaces. The host's experimental AER motion recovery switch affects DLSS inputs separately.
 - [Capture](capture/two_frame_capture.cpp) provides the optional Ctrl+Home diagnostics.
 
 ## ABI
@@ -59,6 +59,10 @@ Serialize calls on one direct queue. Keep each snapshot and its resources alive 
 
 A positive return supplies a new peer (status 0) or a cached peer (1). Zero indicates warm-up (2). Negative returns include a failure stage and HRESULT. History bits 1, 2 and 4 indicate the opposite guide, earlier same-eye guide and successful admission by the motion composer.
 
+When projected history crosses a moving contour, the full-resolution pass can use the current stereo color if this eye's recent image supports it. The check requires a visible stereo sample and evidence of a silhouette, depth step or change in velocity. It skips close objects and the active cabin range. Missing stereo samples still use the existing history and fill paths.
+
+When rotation dominates camera travel, OSR compares colors in the same eye's previous orientation. It ignores motion from a nearer silhouette if a depth footprint reaches the background but the motion texel belongs to the foreground. Camera orbits with substantial translation keep the original screen reference.
+
 ## Diagnostics
 
 Ctrl+Home starts a local capture on the next distinct publication. The recorder saves two full evaluations and the next real color reference. It writes an `ofxr-capture-v23286-*` directory beside the executable or under `%LOCALAPPDATA%\ofxr-bridge\Captures`. Keep captures private. Wait for writes to finish before closing the game and disable captures for timing measurements.
@@ -68,7 +72,7 @@ The original `afw_` stage names are retained for capture readers. Compare `afw_g
 - R records fill (0), opposite eye (1), history (2) or subpixel blend (3). A history result can mix candidate positions.
 - G records fringe (1), history hit (2), miss (4), aligned history (8), adjacent disocclusion (16), history preferred over stereo (32), stale halo (64) and fallback evaluation (128). Multiple attempts may set both hit and miss.
 - B records displacement in sixteenths of an output pixel, clamped to 255.
-- A records the stationary-edge test reached. Zero means no attempt. Values 1 through 7 indicate prerequisites, history position, camera, foreground, raw motion validity, excessive residual and acceptance. Values 8 and 9 indicate a fractional hidden sample and recovered hidden edge.
+- A records the edge test reached. Zero means no attempt. Values 1 through 7 indicate prerequisites, history position, camera, foreground, raw motion validity, excessive residual and acceptance. Values 8 and 9 indicate a fractional hidden sample and recovered hidden edge. Value 10 marks a displaced sample replaced by the current stereo color. Value 11 marks a foreground motion texel rejected during a turn. A later selection may overwrite this marker.
 
 ## Attribution and license
 

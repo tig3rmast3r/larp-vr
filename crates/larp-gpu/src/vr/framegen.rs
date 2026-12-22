@@ -1,4 +1,4 @@
-//! Stereo temporal interpolation after AFW/OSR and before the independent HUD.
+//! Alternate AER and post-AFW/OSR interpolation before the independent HUD.
 //! The D3D12 backend owns its two endpoint copies. The OpenXR thread owns the
 //! handle, and retires its last display fence before replacing any outputs.
 use super::{DepthSnapshot, vr_log};
@@ -15,6 +15,29 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 
+pub(super) mod alternate;
+
+// Output cadence and motion source form one selection in the launcher and F10.
+// Publish both together so the display worker sees one transition per click.
+static ALTERNATE_MODE: AtomicU32 = AtomicU32::new(1);
+const HYBRID_BIT: u32 = 4;
+static ALTERNATE_RESOLUTION: AtomicU32 = AtomicU32::new(50);
+pub(super) fn alternate_mode() -> (u32, bool) {
+    let n = ALTERNATE_MODE.load(Relaxed);
+    (n & 3, n & HYBRID_BIT != 0)
+}
+pub fn alternate_output() -> u32 { alternate_mode().0 }
+pub fn alternate_hybrid() -> bool { alternate_mode().1 }
+pub(crate) fn alternate_fallback() -> bool { STATE.load(Relaxed) == 3 }
+pub fn set_alternate_mode(output: u32, hybrid: bool) {
+    let fps = if output == 2 { 2 } else { 1 };
+    ALTERNATE_MODE.store(fps | if hybrid { HYBRID_BIT } else { 0 }, Relaxed);
+}
+pub fn alternate_resolution() -> u32 { ALTERNATE_RESOLUTION.load(Relaxed) }
+pub fn set_alternate_resolution(n: u32) {
+    ALTERNATE_RESOLUTION.store(if n == 25 { 25 } else { 50 }, Relaxed);
+}
+
 static BACKEND: AtomicU32 = AtomicU32::new(0);
 static MULTIPLIER: AtomicU32 = AtomicU32::new(0); // unset in legacy profiles
 static OFA: AtomicU32 = AtomicU32::new(50);
@@ -23,7 +46,8 @@ const OFA_NAME: &str = "OFA Medium";
 static STATE: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn unavailable() -> bool {
-    super::pd_fg_selected() && backend() != 0 && STATE.load(Relaxed) == 2
+    (super::alternate_selected() || super::pd_fg_selected() && backend() != 0)
+        && STATE.load(Relaxed) == 2
 }
 
 pub fn backend() -> u32 {
@@ -90,6 +114,15 @@ impl Settings {
     }
 }
 pub(crate) fn status() -> Option<String> {
+    if super::alternate_selected() {
+        if super::screen_view() { return None; }
+        let (output, hybrid) = alternate_mode();
+        let method = if hybrid { "Hybrid" } else { OFA_NAME };
+        let state = match STATE.load(Relaxed) {
+            1 => "active", 2 => "unavailable", 3 => "OFA fallback", _ => "waiting",
+        };
+        return Some(format!("Alternate AER / {method} {output}x FPS ({state})"));
+    }
     if !super::pd_fg_selected() {
         return None;
     }
@@ -130,9 +163,24 @@ struct Receipt {
 }
 const _: () = assert!(size_of::<Frame>() == 64 && size_of::<Receipt>() == 64);
 type Submit = unsafe extern "C" fn(*mut *mut c_void, *const Frame, *mut Receipt) -> i32;
+// Optional extension. The old stereo and mono ABI stay at 64 bytes.
+#[repr(C)]
+struct Guide {
+    size: u32,
+    width: u32,
+    height: u32,
+    reserved: u32,
+    motion: *mut c_void,
+    scale: [f32; 2],
+    jitter: [f32; 2],
+}
+const _: () = assert!(size_of::<Guide>() == 40);
+type SubmitHybrid = unsafe extern "C" fn(*mut *mut c_void, *const Frame, *const Guide, *mut Receipt) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 struct Api {
     submit: Submit,
+    eye: Option<Submit>,
+    hybrid: Option<SubmitHybrid>,
     destroy: Destroy,
 }
 fn load() -> Result<Api, String> {
@@ -162,7 +210,11 @@ fn load() -> Result<Api, String> {
         };
         // One process-long module reference. Handles, worker state and textures
         // are independently retired by the display thread.
+        let eye = GetProcAddress(module, c"ofxr_ofa_submit_eye_v1".as_ptr().cast());
+        let hybrid = GetProcAddress(module, c"ofxr_ofa_submit_hybrid_eye_v1".as_ptr().cast());
         Ok(Api {
+            hybrid: hybrid.map(|f| std::mem::transmute::<_, SubmitHybrid>(f)),
+            eye: eye.map(|f| std::mem::transmute::<_, Submit>(f)),
             submit: std::mem::transmute::<_, Submit>(submit),
             destroy: std::mem::transmute::<_, Destroy>(destroy),
         })

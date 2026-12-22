@@ -620,7 +620,7 @@ struct XrSpaceLocation {
 
 // Function pointer typedefs
 type PfnVoid = unsafe extern "system" fn();
-type PfnGetInstanceProcAddr = unsafe extern "system" fn(XrInstance, *const c_char, *mut Option<PfnVoid>) -> XrResult;
+pub(super) type PfnGetInstanceProcAddr = unsafe extern "system" fn(XrInstance, *const c_char, *mut Option<PfnVoid>) -> XrResult;
 type PfnCreateInstance = unsafe extern "system" fn(*const XrInstanceCreateInfo, *mut XrInstance) -> XrResult;
 type PfnDestroyInstance = unsafe extern "system" fn(XrInstance) -> XrResult;
 type PfnGetSystem = unsafe extern "system" fn(XrInstance, *const XrSystemGetInfo, *mut XrSystemId) -> XrResult;
@@ -877,6 +877,10 @@ mod loader_tests {
 }
 
 fn load_openxr_library() -> Result<(HMODULE, PathBuf, PfnGetInstanceProcAddr), String> {
+    if super::proton::enabled() {
+        let (module, get_proc) = super::proton::runtime()?;
+        return Ok((module, PathBuf::from(super::proton::BRIDGE), get_proc));
+    }
     let override_path = std::env::var("LARP_OPENXR_LOADER").ok();
     let mut tried = Vec::new();
     for path in openxr_loader_candidates(override_path.as_deref(), exe_dir(), system_loader_directory()) {
@@ -1307,15 +1311,58 @@ impl OpenXrSession {
         }
 
         // Query recommended stereo eye dimensions.
-        let views = stereo_views(&fns, instance, system_id).inspect_err(|_| unsafe {
-            if view_space != XR_NULL_HANDLE {
-                (fns.destroy_space)(view_space);
+        let mut view_count = 0u32;
+        let r = unsafe {
+            (fns.enum_view_configs)(
+                instance,
+                system_id,
+                XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                0,
+                &mut view_count,
+                ptr::null_mut(),
+            )
+        };
+        if !xr_succeeded(r) || view_count < 2 {
+            unsafe {
+                (fns.destroy_space)(space);
+                (fns.destroy_session)(session);
+                (fns.destroy_instance)(instance);
+                FreeLibrary(module);
             }
-            (fns.destroy_space)(space);
-            (fns.destroy_session)(session);
-            (fns.destroy_instance)(instance);
-            FreeLibrary(module);
-        })?;
+            return Err(format!("xrEnumerateViewConfigurationViews failed (XrResult={r}, count={view_count})"));
+        }
+        let mut views = vec![
+            XrViewConfigurationView {
+                ty: XR_TYPE_VIEW_CONFIGURATION_VIEW,
+                next: ptr::null_mut(),
+                recommendedImageRectWidth: 0,
+                maxImageRectWidth: 0,
+                recommendedImageRectHeight: 0,
+                maxImageRectHeight: 0,
+                recommendedSwapchainSampleCount: 1,
+                maxSwapchainSampleCount: 1,
+            };
+            view_count as usize
+        ];
+        let r = unsafe {
+            (fns.enum_view_configs)(
+                instance,
+                system_id,
+                XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                view_count,
+                &mut view_count,
+                views.as_mut_ptr(),
+            )
+        };
+        if !xr_succeeded(r) {
+            unsafe {
+                (fns.destroy_space)(space);
+                (fns.destroy_session)(session);
+                (fns.destroy_instance)(instance);
+                FreeLibrary(module);
+            }
+            return Err(format!("xrEnumerateViewConfigurationViews fill failed (XrResult={r})"));
+        }
 
         // Prefer R8G8B8A8_UNORM_SRGB so the OpenXR compositor treats our sRGB-encoded
         // game pixels as sRGB (no double-gamma / washed-out blacks!). Our compute shader
@@ -1520,7 +1567,7 @@ impl OpenXrSession {
             match ev.ty {
                 XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED => {
                     let changed = unsafe { &*ptr::from_ref(&ev).cast::<XrEventDataSessionStateChanged>() };
-                    if changed.session != self.session {
+                    if super::level_recenter() && changed.session != self.session {
                         continue;
                     }
                     self.session_state = changed.state;
@@ -1544,8 +1591,10 @@ impl OpenXrSession {
                             }
                         }
                         XR_SESSION_STATE_STOPPING => {
-                            self.local_changes = LocalChanges::default();
-                            self.last_valid_views = None;
+                            if super::level_recenter() {
+                                self.local_changes = LocalChanges::default();
+                                self.last_valid_views = None;
+                            }
                             if self.session_running {
                                 let _ = unsafe { (self.fns.end_session)(self.session) };
                                 self.session_running = false;
@@ -1557,7 +1606,10 @@ impl OpenXrSession {
                         _ => {}
                     }
                 }
-                XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING => {
+                // Keep the previous numeric trigger in legacy mode. Only the
+                // correctly typed event (40) may be read as a change payload.
+                25 if !super::level_recenter() => super::recenter(),
+                XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING if super::level_recenter() => {
                     let change = unsafe { &*ptr::from_ref(&ev).cast::<XrEventDataReferenceSpaceChangePending>() };
                     if self.local_changes.schedule(
                         self.session_running && change.session == self.session,

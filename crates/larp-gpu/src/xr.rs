@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 static AT_START: OnceLock<bool> = OnceLock::new();
 
 pub fn supported_mode() -> bool {
-    matches!(crate::vr::stereo_mode(), 2 | 3 | 5)
+    matches!(crate::vr::stereo_mode(), 2 | 3 | 5 | 8)
 }
 
 /// Called once inside VR initialization after the saved profile has been applied.
@@ -136,10 +136,10 @@ mod tests {
                 assert!(!crate::list::thin_on());
             }
             crate::vr::set_rt_per_eye(!on);
-            for mode in [6, 3, 5, 2, 4, 7] {
+            for mode in [6, 3, 5, 8, 2, 4, 7] {
                 crate::vr::set_stereo_mode(mode);
                 assert_eq!(enabled_at_launch(), on);
-                assert_eq!(enabled(), on && matches!(mode, 2 | 3 | 5));
+                assert_eq!(enabled(), on && matches!(mode, 2 | 3 | 5 | 8));
             }
             return;
         }
@@ -147,24 +147,26 @@ mod tests {
         let root = std::env::temp_dir().join(format!("larp-rt-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(root.join("larp")).unwrap();
-        for (vr, mode, framework, pref, denoisers, deferred, expected) in [
-            ("1", 2, 0, "", "", "1", "1"),
-            ("1", 2, 1, "1", "", "auto", "1"),
-            ("1", 3, 0, "1", "", "1", "1"),
-            ("1", 5, 0, "1", "reflections", "0", "1"),
-            ("1", 5, 1, "", "", "1", "1"),
-            ("1", 2, 1, "0", "", "1", "0"),
-            ("1", 3, 0, "0", "", "auto", "0"),
-            ("1", 2, 0, "1", " Histories ", "1", "0"),
-            ("1", 5, 0, "1", "0", "1", "0"),
-            ("0", 2, 1, "1", "", "1", "0"),
-            ("1", 0, 0, "1", "", "1", "0"),
-            ("1", 1, 0, "1", "", "1", "0"),
-            ("1", 4, 0, "1", "", "1", "0"),
-            ("1", 6, 0, "1", "", "1", "0"),
-            ("1", 7, 0, "1", "", "1", "0"),
+        for (vr, mode, pref, denoisers, deferred, expected) in [
+            ("1", 2, "", "", "1", "0"),
+            ("1", 2, "1", "", "auto", "1"),
+            ("1", 3, "1", "", "1", "1"),
+            ("1", 5, "1", "reflections", "0", "1"),
+            ("1", 5, "", "", "1", "0"),
+            ("1", 2, "0", "", "1", "0"),
+            ("1", 3, "0", "", "auto", "0"),
+            ("1", 2, "1", " Histories ", "1", "0"),
+            ("1", 5, "1", "0", "1", "0"),
+            ("0", 2, "1", "", "1", "0"),
+            ("1", 0, "1", "", "1", "0"),
+            ("1", 1, "1", "", "1", "0"),
+            ("1", 4, "1", "", "1", "0"),
+            ("1", 6, "1", "", "1", "0"),
+            ("1", 7, "1", "", "1", "0"),
+            ("1", 8, "", "", "1", "0"),
+            ("1", 8, "1", "", "1", "1"),
         ] {
-            let mut profile = format!("stereo_mode = {mode}\nreconstruction_framework = {framework}\n");
+            let mut profile = format!("stereo_mode = {mode}\n");
             if !pref.is_empty() {
                 profile.push_str(&format!("rt_per_eye = {pref}\n"));
             }

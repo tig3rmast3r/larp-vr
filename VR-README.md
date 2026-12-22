@@ -12,19 +12,35 @@ Select **Auto (OpenXR headset)** under **VR Output Resolution**, or **Auto (Open
 
 The fixed sizes, flat mode and upscaler setting are independent. An explicit `LARP_RESOLUTION` takes precedence for the current launch.
 
-## Update from v0.9.7
+## Updating to v0.9.30
 
-Close LARP. Move the old **shader-replace** folder outside the installation. Extract **larp-vr-v0.9.8-update-from-v0.9.7-win64.zip** over your v0.9.7 folder and keep the existing D3D12, dlss and fsr folders. Use the standalone archive for older versions.
+Close the game and launcher, back up custom bindings.ini and RealVR.ini files, and extract the full standalone ZIP over your installation. Keep your existing shader cache and PureDark plugin. See [release notes](https://github.com/egaliTechnology/larp-vr/releases/tag/v0.9.30) for the new mode names.
 
 Lucia tracking has been tested with simulated alternate skeletons. In-game confirmation is pending. Hybrid can still show judder in some interiors.
 
 ## AER reconstruction
 
-This package builds the standard runtime. The optional nonlinear executable from the upstream release is separate. Its restart option requires that executable, AFW and the DLSS backend. A nonlinear setting saved by a different installation will not select it in a standard-only package.
+The launcher still runs Nonlinear AFW + DLSS FG from its separate executable. To carry that build forward, pass `-NonlinearPackage` with the path to a trusted dual-executable release ZIP when running `Build-Standalone-Zip.ps1`. Select regular AER to use OSR, OFA or per-eye histories. The launcher remembers those choices while the nonlinear executable runs.
+
+The launcher's optional **OSR cabin correction** applies to first-person vehicles. Enable it before launch or set `LARP_OSR_CABIN=1`. Level recenter and third-person rotation are independent startup options. All three default to off.
 
 In the launcher's VR page, select **AER + Reconstruction** (mode 2) or **AER + Reconstruction + FrameGen** (mode 5). Immediately below, choose **AFW** or **OSR** under **Reconstruction Framework**. Older profiles use AFW until a different choice is saved. You can also switch in **F10 → VR → Reconstruction Framework** during play. Confirm the choice and close the menu. The display worker finishes the current submission and starts fresh reconstruction and interpolation histories. Allow a few real frames for warm-up. Your generator, multiplier and quality stay selected. The choice is saved for the next launch.
 
 OSR comes with this build. Keep `ofxr_osr.dll` and `RealVR.ini` beside `larp.exe`. No separate OFXR installation, OpenXR layer or PureDark provider is needed for OSR. The [OSR source and offline build instructions](vr-package/osr/src/README.md) are included. It receives the same HUD-free color, raw motion and depth as the AFW input. After two continuous alternating frames, check `vr.log` for `history=0x7` and `osr=true`. Gaps restart the history. During warm-up the worker displays real eyes.
+
+**F10 → VR → AER motion recovery** is an experimental live setting for AFW, OSR and Alternate AER with DLSS Super Resolution. It starts on. Toggle it in a fixed scene while following a moving object. The renderer retries same-eye motion only where the usual camera reprojection failed, both raw vectors exist, and neighbouring pixels agree in depth and motion. The first-person cabin correction stays independent. Compare the outline of the object and the background as they separate. The switch leaves the native AFW and OSR inputs unchanged.
+
+For **Alternate AER (OFXR)** (mode 8), select **AER Output** on the VR page of the launcher or in F10. The simulation advances on every eye render. Each eye has its own optical flow history. The runtime keeps the real eye at the target time, fills the other eye from its previous and next real images, and adds the HUD afterward. This requires one later eye render to complete the stereo image. The headset receives each eye's render orientation for timewarp.
+
+- **OFA 1x** and **Hybrid 1x** complete one stereo image per game frame. Existing profiles keep their OFA selection.
+- **Hybrid** uses the corrected motion field from DLSS Super Resolution. Each vector already spans two successive renders of the same eye. The shader tests agreement between the two warped colours and uses NVIDIA optical flow where agreement is poor. It shares one optical-flow calculation across all output samples and skips depth search. The HUD is composed separately.
+- In first-person vehicles, DLSS Super Resolution checks nearby interior motion separately from the scenery in Alternate AER and AER with AFW or OSR. After three compatible renders, the correction covers surfaces within 1.35 m at the selected world scale. During turns the renderer estimates motion relative to the cabin when the observed vectors support it. Nearby surfaces with good correspondence retain their measured motion even if the overall fit is weak. Alternate Hybrid uses the same result for interpolation.
+- To compare during play, open **F10 → VR → AER Output** and keep the same OFA Resolution. After a change, allow a few real frames for the histories to fill. The performance overlay distinguishes **Hybrid AER** from **OFA fallback**. The runtime checks both the DLSS recording order and the actual presentation sequence across all three eye renders. Missing or unverified motion, another upscaler without corrected vectors, or an older provider can cause fallback. The VR log counts guided and optical-only input submissions.
+- **OFA 2x** and **Hybrid 2x** also insert an intermediate stereo image. The two eyes use matching quarter and three-quarter samples from consecutive intervals. The mixed image uses a half-step sample and the other eye's real image. Every sample comes directly from real input images.
+- **OFA Resolution** controls the Medium flow calculation at 25% or 50%. Both eyes keep their full output dimensions. Use the bundled `ofxr_ofa.dll` with its single-eye entry point. AFW, OSR and DLSS Frame Generation are bypassed. DLSS Super Resolution remains independently available.
+- Keep the upscaler hook active (for example DLSS Performance) so the runtime can identify each rendered eye. Without those labels it falls back to regular AER and suspends interpolation.
+- During flat cutscenes and menus, Alternate suspends stereo interpolation and requests native 2x frame generation if enabled and supported. This applies to both output rates. At the end of the scene it releases the native generator and starts fresh eye histories with your saved OFA or Hybrid settings.
+- At 90 Hz, 2x targets up to 45 alternating renders per second. Check the F9 readout and the `Alternate AER` counters in `vr.log` for actual delivery. Extra images start once both eyes have continuous history. Cuts and missing inputs restart that history.
 
 Mode 5 interpolates the reconstructed stereo pair before the separate HUD is applied. Select **Frame Generation** in the launcher or F10 VR page. The multiplier controls how many headset intervals the game targets per real pair. At 90 Hz, 2× targets 45 fps, 3× targets 30 fps and 4× targets 22.5 fps. Actual delivery depends on GPU headroom.
 
@@ -38,10 +54,9 @@ The [OFA provider](vr-package/framegen/src/README.md) ships as `ofxr_ofa.dll` wi
 During stereo gameplay, OFA paces real frames at the headset refresh divided by the multiplier. Flat scenes bypass stereo OFA and keep their own presentation cadence. A late XR worker cannot reduce the divisor. A small scheduling delay can be recovered by up to 0.2 ms per frame. Longer stalls restart the clock. If the provider becomes unavailable the optical cap is released.
 
 In `vr.log`, look for `OFA Medium` with `rc=1` and `intermediates=1`, `2` or `3`. Switching generator or quality starts new history. Mode 2 keeps only reconstruction. Kestrel Hybrid keeps its existing DLSS options.
-
 ## Per-eye ray tracing history
 
-**Graphics & Advanced → FIX RT GI and Reflection flickering** is on by default for Synced Stereo and both AER modes, with AFW or OSR. It keeps separate GI and reflection histories for the two eyes. In Synced Stereo the right eye traces its own screen probes while the two passes can still share world-space caches.
+**Graphics & Advanced → FIX RT GI and Reflection flickering** is off by default and available for Synced Stereo, Alternate AER and both AER reconstruction modes. It keeps separate GI and reflection histories for the two eyes. In Synced Stereo the right eye traces its own screen probes while the two passes can still share world-space caches.
 
 The launcher and **F10 → VR Adv** save the same `rt_per_eye` preference in `vr_settings.ini`. The game reads it on startup, including launches through `Launch-VR.cmd`. Restart after changing the fix or switching into a supported projection from another mode. While the fix is selected the launcher hides **Deferred Command Lists** and the game disables deferred recording automatically. Turning the fix off restores the launcher's saved choice and exposes the original RT history controls in F10.
 
@@ -56,13 +71,13 @@ This mode keeps the original accumulation lengths and bypasses the reflection hi
    - If placed next to your `Game\` folder, it launches immediately.
    - Otherwise, paste the path to your `Game` folder (or the game executable) once — `Launch-VR.cmd` saves it automatically to `game_path.txt` and `%LOCALAPPDATA%\larp\game_path.txt` for 1-click launches going forward.
 
+### OpenXR loader
+
+The host tries a nonempty `LARP_OPENXR_LOADER` override first, then the loader next to the executable, System32 and the usual Windows and SteamVR locations. A DLL missing the OpenXR entry point is skipped. Use only trusted x64 loaders. To bundle a verified `target\release\openxr_loader.dll`, pass `-IncludeOpenXRLoader` to `vr-package\Build-Standalone-Zip.ps1`. Default builds omit it.
+
 ### Custom data folder
 
 When `LARP_DATA_DIR` is set, the VR launcher reads and writes the picture settings under that folder and passes the same path to the game. With no override, it uses `%LOCALAPPDATA%\larp\data`. The VR configuration and shader cache keep their usual locations. The launcher also respects an existing `RUST_LOG` filter.
-
-### OpenXR loader for standalone builds
-
-If the runtime is outside the usual install paths, place a compatible x64 `openxr_loader.dll` next to `larp.exe`. The loader selection honors `LARP_OPENXR_LOADER` first, then checks the executable folder. If the local loader is missing or lacks the OpenXR entry point, the host checks System32 explicitly before the usual Windows and SteamVR paths. When building a standalone ZIP, an optional loader staged in `target\release` is included at the archive root.
 
 ## PureDark AFW for LARP VR v0.9.8
 
@@ -191,7 +206,9 @@ These features draw on ideas from [Kestrel Next v0.20.1](https://github.com/nian
 | Toggle **First / Third Person** | `F7` | `F10 → VR → Camera Perspective` |
 | Toggle **Performance Overlay** | `F9` | `F10 → VR → Performance Overlay` |
 
-**Recenter** sets the current head position and horizontal forward direction once. Look toward the direction you want to face and press **F8**, use the gamepad shortcut, or select **F10 → VR → Recenter VR View**. The horizon stays level when you straighten your head. A tilted head at reset does not tilt the world. The request waits for fresh tracking and a usable horizontal direction if you are looking straight up or down. SteamVR changes to the OpenXR LOCAL space use the same level origin when the change takes effect.
+**Third-person local yaw** (`LARP_PITCHED_YAW=1`) rotates the on-foot camera around its tilted up axis when looking sideways after stick pitch. Aiming and vehicle cameras retain their original transforms. This and level recentering are independent launch options, both off by default.
+
+**Level recenter** (`LARP_LEVEL_RECENTER=1`) sets the current head position and horizontal forward direction once. Look toward the direction you want to face and press **F8**, use the gamepad shortcut, or select **F10 → VR → Recenter VR View**. The horizon stays level when you straighten your head. A tilted head at reset does not tilt the world. The request waits for fresh tracking and a usable horizontal direction if you are looking straight up or down. SteamVR changes to the OpenXR LOCAL space use the same level origin when the change takes effect.
 
 *(The gamepad menu chord suppresses weapon-wheel / gun draw inputs while opening the menu.)*
 
@@ -224,11 +241,27 @@ Set `LARP_VR_POSE_EXPORT=1` to publish the headset and controller poses every he
 
 **Quest button prompts:** set `LARP_PROMPTS=quest` (or **Prompts → Meta Quest** in the launcher's controls, `Prompts = quest` in `bindings.ini`) to draw Touch controller buttons in the game's on-screen prompts in place of the Xbox pictures: the grips read **LG** / **RG**, and the direction pad shows arrows round a **T** (right thumbrest + left stick). A/B/X/Y, triggers, sticks and Menu keep the game's pictures. Keyboard and PlayStation prompts still switch in automatically as in `auto`.
 
+## Visual effects in F10
+
+Open **F10 → HDR & FX** to change the picture for this title. Existing settings keep their values. Use **Default** to restore each control independently.
+
+| Controls | To match the removal or fix in FUNK | When it takes effect |
+| --- | --- | --- |
+| Vignette, Depth of field, Lens flare, Dark screen edges, Screen overlay, Aim and speed vignette | Off | Next game start |
+| Weather Fix override (F10) | On | Next game start |
+| Rain Fix override (F10) | On | Live |
+| No filter — vignette, colour filter, film grain, lens effects | On | Live |
+
+Weather and rain follow the launcher on **Default**. No filter neutralizes individual timecycle groups. Its vignette affects the scene gradients separately from the final Vignette pass and the VR comfort vignette. Lens effects targets distortion and chromatic aberration. Lens flare uses the photo mode modifier. Screen overlay targets the scene composite and leaves the HUD controls alone. VR already bypasses depth of field. Restore Dark screen edges if square artifacts appear.
+
+The title hooks target build **1.0.2.1**. F10 reports when another mod such as VISE owns the timecycle update. In that case the No filter choices are saved and can take effect on a compatible launch. The updated shader translator may rebuild cached shaders on first launch.
+
 ## Troubleshooting & Logs
 - **VR debug log:** `%LOCALAPPDATA%\larp\vr.log`
 - **Saved VR settings:** `%LOCALAPPDATA%\larp\vr_settings.ini`
 - **Saved game dump path:** `game_path.txt` (next to `Launch-VR.cmd`) and `%LOCALAPPDATA%\larp\game_path.txt`
 - **Custom OpenXR loader:** Set `LARP_OPENXR_LOADER` if your OpenXR runtime is not auto-detected.
+- **Linux (experimental):** See [VR headset](linux/README.md#vr-headset) in the Linux guide.
 
 ---
 

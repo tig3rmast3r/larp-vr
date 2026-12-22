@@ -57,6 +57,23 @@ fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
+/// VISE's proxy can install its timecycle hook before the title starts.
+#[cfg(windows)]
+pub(super) fn vise_loaded() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let name: Vec<u16> = "vise_core.dll\0".encode_utf16().collect();
+    // SAFETY: NUL-terminated module name. This only checks a loaded module.
+    !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null()
+}
+
+#[cfg(not(windows))]
+pub(super) fn vise_loaded() -> bool {
+    false
+}
+
 fn has_ext(path: &Path, ext: &str) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }

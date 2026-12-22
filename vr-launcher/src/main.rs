@@ -34,6 +34,9 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
 
     ui.set_display_mode(cfg.display_mode);
     ui.set_stereo_mode(cfg.stereo_mode);
+    ui.set_nonlinear_outer(cfg.nonlinear_outer);
+    ui.set_nonlinear_grid(cfg.nonlinear_grid);
+    ui.set_nonlinear_gaze(cfg.nonlinear_gaze);
     ui.set_reconstruction_framework(cfg.reconstruction_framework);
     sync_framegen_to_ui(cfg, ui);
     ui.set_vfov(cfg.vfov);
@@ -41,6 +44,12 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_skeletal_ik(cfg.skeletal_ik);
     ui.set_motion_controls(cfg.motion_controls);
     ui.set_foveated_dlss_pct(cfg.foveated_dlss_pct);
+    ui.set_foveal_scale_index(cfg.foveal_scale_index);
+    ui.set_foveated_gi(cfg.foveated_gi);
+    ui.set_nonlinear_gi(cfg.nonlinear_gi);
+    ui.set_clarity_lod(cfg.clarity_lod);
+    ui.set_clarity_history(cfg.clarity_history);
+    ui.set_clarity_periphery(cfg.clarity_periphery);
     ui.set_cheeky_periph_dlaa(cfg.cheeky_periph_dlaa);
     ui.set_vrs_mode(cfg.vrs_mode);
     ui.set_adaptive_lod(cfg.adaptive_lod);
@@ -56,13 +65,16 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_ipd_tenths((cfg.ipd_mm * 10.0).round() as i32);
     ui.set_roomstep(cfg.roomstep);
     ui.set_veh_tilt_pct(cfg.veh_tilt_pct);
+    ui.set_level_recenter(cfg.level_recenter);
+    ui.set_pitched_yaw(cfg.pitched_yaw);
+    ui.set_osr_cabin(cfg.osr_cabin);
     ui.set_pose_export(cfg.pose_export);
     ui.set_skip_intro(cfg.skip_intro);
 
     let vr_res_idx = config::VR_RESOLUTIONS
         .iter()
         .position(|r| r.eq_ignore_ascii_case(cfg.vr_resolution.trim()))
-        .unwrap_or(6) as i32;
+        .unwrap_or(7) as i32;
     let flat_res_idx = config::FLAT_RESOLUTIONS
         .iter()
         .position(|r| r.eq_ignore_ascii_case(cfg.flat_resolution.trim()))
@@ -91,6 +103,8 @@ fn sync_framegen_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_framegen_backend_idx(index(&config::FG_BACKENDS, fg.backend));
     ui.set_framegen_multiplier_idx(fg.multiplier - 2);
     ui.set_ofa_resolution_idx(index(&config::OFA_RESOLUTIONS, fg.ofa_resolution));
+    ui.set_alternate_output_idx(cfg.alternate.output_index());
+    ui.set_alternate_resolution_idx(index(&config::OFA_RESOLUTIONS, cfg.alternate.resolution));
     ui.set_dlss_fg_mult(i32::from(cfg.fps_lock == 2));
 }
 
@@ -99,25 +113,38 @@ fn sync_vr_preferences(ui: &MainWindow, cfg: &mut LauncherConfig) {
         ui.get_framegen_backend_idx(), ui.get_framegen_multiplier_idx(),
         ui.get_ofa_resolution_idx(),
     );
+    let alternate = config::AlternateAer::from_indices(
+        ui.get_alternate_output_idx(), ui.get_alternate_resolution_idx(),
+    );
+    cfg.sync_rt_preference(ui.get_rt_per_eye());
+    ui.set_rt_per_eye(cfg.rt_per_eye);
     cfg.sync_vr_preferences(
-        ui.get_stereo_mode(), ui.get_reconstruction_framework(), ui.get_rt_per_eye(),
-        framegen, ui.get_dlss_fg_mult() + 1,
+        ui.get_stereo_mode(), ui.get_reconstruction_framework(),
+        framegen, ui.get_dlss_fg_mult() + 1, alternate,
     );
     ui.set_stereo_mode(cfg.stereo_mode);
     ui.set_reconstruction_framework(cfg.reconstruction_framework);
-    ui.set_rt_per_eye(cfg.rt_per_eye);
     sync_framegen_to_ui(cfg, ui);
 }
 
 fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.game_dir = ui.get_game_dir().to_string();
     cfg.display_mode = ui.get_display_mode();
+    cfg.nonlinear_outer = ui.get_nonlinear_outer();
+    cfg.nonlinear_grid = ui.get_nonlinear_grid();
+    cfg.nonlinear_gaze = ui.get_nonlinear_gaze();
     sync_vr_preferences(ui, cfg);
     cfg.vfov = ui.get_vfov();
     cfg.sharpness_pct = ui.get_sharpness_pct();
     cfg.skeletal_ik = ui.get_skeletal_ik();
     cfg.motion_controls = ui.get_motion_controls();
     cfg.foveated_dlss_pct = ui.get_foveated_dlss_pct();
+    cfg.foveal_scale_index = ui.get_foveal_scale_index();
+    cfg.foveated_gi = ui.get_foveated_gi();
+    cfg.nonlinear_gi = ui.get_nonlinear_gi();
+    cfg.clarity_lod = ui.get_clarity_lod();
+    cfg.clarity_history = ui.get_clarity_history();
+    cfg.clarity_periphery = ui.get_clarity_periphery();
     cfg.cheeky_periph_dlaa = ui.get_cheeky_periph_dlaa();
     cfg.vrs_mode = ui.get_vrs_mode();
     cfg.adaptive_lod = ui.get_adaptive_lod();
@@ -132,6 +159,9 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.ipd_mm = ui.get_ipd_tenths() as f32 / 10.0;
     cfg.roomstep = ui.get_roomstep();
     cfg.veh_tilt_pct = ui.get_veh_tilt_pct();
+    cfg.level_recenter = ui.get_level_recenter();
+    cfg.pitched_yaw = ui.get_pitched_yaw();
+    cfg.osr_cabin = ui.get_osr_cabin();
     cfg.pose_export = ui.get_pose_export();
     cfg.skip_intro = ui.get_skip_intro();
 

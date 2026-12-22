@@ -16,7 +16,7 @@ void check(bool ok, const char* message) {
 }
 void api(HRESULT hr) {
     if (FAILED(hr)) {
-        std::fprintf(stderr, "D3D12 WARP fixture failed (0x%08lx)\n", static_cast<unsigned long>(hr));
+        std::fprintf(stderr, "D3D12 fixture failed (0x%08lx)\n", static_cast<unsigned long>(hr));
         throw std::runtime_error("WARP setup");
     }
 }
@@ -71,8 +71,8 @@ void verify_sampling(const xrfg::DlssMotionVectorFrame& g, const LarpFrame& now,
     }
 }
 
-void run(bool submit) {
-    // Software adapter only. No title resources or headset.
+void run(bool submit, bool hardware) {
+    // WARP by default. --hardware selects the default GPU. No title resources or headset.
     ComPtr<ID3D12Debug> debug;
     if (submit && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
         debug->EnableDebugLayer();
@@ -81,7 +81,7 @@ void run(bool submit) {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     api(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
-    api(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
+    if (!hardware) api(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
     api(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
     D3D12_COMMAND_QUEUE_DESC q{};
     api(device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)));
@@ -237,6 +237,8 @@ void run(bool submit) {
         check(ok, "D3D12 validation");
     };
     std::printf("D3D12 debug layer=%d\n", info ? 1 : 0);
+    ComPtr<ID3D12Fence> submitted;
+    if (!hardware) api(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&submitted)));
     for (unsigned seq : {1,2,3,4,5,6,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24}) {
         auto f = make_frame(seq);
         f.scale[0] = f.scale[1] = 1;
@@ -256,6 +258,12 @@ void run(bool submit) {
 #endif
         };
         const int rc = call();
+        // WARP JIT compilation can exceed the live provider frame budget.
+        // Drain the software queue before reusing the input fixtures.
+        if (submitted && rc == 1) {
+            api(queue->Signal(submitted.Get(), seq));
+            api(submitted->SetEventOnCompletion(seq, nullptr));
+        }
         check(f.motion == original.motion && f.depth == original.depth && f.color == original.color &&
               f.scale[0] == original.scale[0] && f.scale[1] == original.scale[1] &&
               f.jitter[0] == original.jitter[0] && f.jitter[1] == original.jitter[1],
@@ -296,8 +304,11 @@ void run(bool submit) {
 int main(int argc, char** argv) {
     try {
         const bool submit = argc == 2 && std::string_view(argv[1]) == "--submit";
-        run(submit);
-        std::puts(submit ? "LARP full OSR DLL: PASS (D3D12 WARP)" :
+        const bool hardware = argc == 2 && std::string_view(argv[1]) == "--hardware";
+        check(argc == 1 || submit || hardware, "usage: guide_test [--submit | --hardware]");
+        run(submit || hardware, hardware);
+        std::puts(hardware ? "LARP full OSR DLL: PASS (D3D12 default adapter)" :
+                  submit ? "LARP full OSR DLL: PASS (D3D12 WARP)" :
             "LARP raw guides to stock OSR: PASS (CPU/WARP, no submissions)");
         std::fflush(stdout);
         return 0;

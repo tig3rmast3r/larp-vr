@@ -39,7 +39,7 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Tar
 
 #[cfg(test)]
 pub(crate) use menu::first_binding_row;
-pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids};
+pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, VR_BACK, input_with_pad_ids};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys,
@@ -84,6 +84,11 @@ impl Opt {
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
         match self.def.when {
+            When::Now if matches!(self.def.target, Target::NoFilter(_))
+                && NOFILTER_HOOK.load(Ordering::Relaxed) != NOFILTER_HOOK_PLACED =>
+            {
+                When::Start("the timecycle hook is unavailable in this run")
+            }
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
@@ -154,6 +159,47 @@ static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
 pub fn first_person_fov() -> Option<f32> {
     let degrees = FIRST_PERSON_FOV.load(Ordering::Relaxed);
     (degrees != 0).then_some(f32::from(degrees))
+}
+
+// Group bits are independent. Changing one in F10 must not reset the other three.
+static NOFILTER: AtomicU8 = AtomicU8::new(0);
+static NOFILTER_HOOK: AtomicU8 = AtomicU8::new(NOFILTER_HOOK_NONE);
+/// No supported timecycle hook available for this build.
+pub const NOFILTER_HOOK_NONE: u8 = 0;
+/// A live timecycle hook reads the mask on every update.
+pub const NOFILTER_HOOK_PLACED: u8 = 1;
+/// VISE or another modification owns the timecycle update.
+pub const NOFILTER_HOOK_OTHER_CODE: u8 = 2;
+
+/// The nofilter groups to hold at neutral this frame.
+pub fn nofilter_mask() -> u8 {
+    NOFILTER.load(Ordering::Relaxed) & larp_game::settings::NOFILTER_ALL
+}
+
+fn set_nofilter(bit: u8, off: bool) {
+    if off {
+        NOFILTER.fetch_or(bit, Ordering::Relaxed);
+    } else {
+        NOFILTER.fetch_and(!bit, Ordering::Relaxed);
+    }
+}
+
+/// Said once by `apps/larp` `timecycle` before the title runs.
+pub fn set_nofilter_hook(state: u8) {
+    NOFILTER_HOOK.store(state, Ordering::Relaxed);
+}
+
+// A saved F10 override applies on the next launch. Default preserves the existing
+// launcher contract, including its strict check for the value "1".
+static WEATHER_FIX: AtomicBool = AtomicBool::new(false);
+
+fn weather_enabled(choice: Option<f64>, launch: Option<&str>) -> bool {
+    choice.map_or_else(|| launch.is_some_and(|s| s.trim() == "1"), |v| v >= 0.5)
+}
+
+/// Startup choice shared by the weather and rain hooks.
+pub fn weather_fix() -> bool {
+    WEATHER_FIX.load(Ordering::Relaxed)
 }
 
 // The menu writes only the choice. The weather thread owns all game memory changes.
@@ -282,7 +328,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
+        Target::RayReconstruction | Target::ScreenEffect(_) | Target::NoFilter(_) | Target::Hdr => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -302,6 +348,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
         | Target::RainFix
+        | Target::WeatherFix
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
         | Target::PerfAlerts => None,
@@ -354,7 +401,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value.map_or_else(larp_gpu::vr::active, |v| v == 1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
-        // Read once, at the first translation; the aim vignette by `apps/larp` through
+        // Read once at first translation. Aim vignette and lens flare use
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
             let kept = value.is_none_or(|v| v >= 0.5);
@@ -363,7 +410,8 @@ fn ours(target: Target, value: Option<f64>) {
                 ScreenEffect::Vignette => larp_gpu::shader_cache::ask_vignette(kept),
                 ScreenEffect::DarkEdges => larp_gpu::shader_cache::ask_dark_edges(kept),
                 ScreenEffect::HeatHaze => larp_gpu::shader_cache::ask_heat_haze(kept),
-                ScreenEffect::AimVignette => {}
+                ScreenEffect::ScreenOverlay => larp_gpu::shader_cache::ask_screen_overlay(kept),
+                ScreenEffect::AimVignette | ScreenEffect::LensFlare => {}
             }
         }
         // Borderless fullscreen by default unless windowed is chosen.
@@ -372,6 +420,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::NoFilter(bit) => set_nofilter(bit, value.is_some_and(|v| v >= 0.5)),
+        Target::WeatherFix => WEATHER_FIX.store(
+            weather_enabled(value, std::env::var("LARP_WEATHER_FIX").ok().as_deref()),
+            Ordering::Relaxed,
+        ),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
@@ -401,7 +454,12 @@ fn ours_status(def: &Setting) -> String {
         Target::RainFix if !RAIN_HOOK.load(Ordering::Relaxed) => {
             "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".into()
         }
-        Target::RainFix => String::new(),
+        Target::NoFilter(_) => match NOFILTER_HOOK.load(Ordering::Relaxed) {
+            NOFILTER_HOOK_PLACED => String::new(),
+            NOFILTER_HOOK_OTHER_CODE => "Timecycle unavailable. Check for VISE or another mod.".into(),
+            _ => "No filter unavailable. Requires the timecycle hook for build 1.0.2.1.".into(),
+        },
+        Target::RainFix | Target::WeatherFix => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
@@ -882,6 +940,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::RainFix
+            | Target::WeatherFix
+            | Target::NoFilter(_)
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
             | Target::PerfAlerts => None,
@@ -928,6 +988,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::RainFix
+            | Target::WeatherFix
+            | Target::NoFilter(_)
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
             | Target::PerfAlerts => {}
@@ -1741,9 +1803,18 @@ mod tests {
     }
 
     #[test]
+    fn weather_defaults_to_the_launcher_and_allows_explicit_f10_choices() {
+        for launch in [None, Some("0"), Some("on"), Some("true"), Some(""), Some(" 1 "), Some("1")] {
+            assert_eq!(weather_enabled(None, launch), matches!(launch, Some(" 1 " | "1")));
+            assert!(weather_enabled(Some(1.0), launch));
+            assert!(!weather_enabled(Some(0.0), launch));
+        }
+    }
+
+    #[test]
     fn offline_screen_effects_use_the_runtime_file_and_override_precedence() {
         let file = file::File::parse(
-            "[picture]\nvignette = on\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\n",
+            "[picture]\nvignette = on\nvignette = OFF\nvignette = typo\nscreen_overlay = off\nheat_haze = off\nheat_haze = default\n",
         );
         let mut opts = options(Path::new("settings.ini"), &file);
         let vignette = opts.iter_mut().find(|o| o.def.key == "vignette").unwrap();
@@ -1751,6 +1822,11 @@ mod tests {
         assert_eq!(vignette.written(), Some(0.0));
         vignette.env = Some(("on".to_owned(), 1.0));
         assert_eq!(vignette.written(), Some(1.0));
+        let overlay = opts.iter_mut().find(|o| o.def.key == "screen_overlay").unwrap();
+        overlay.env = None;
+        assert_eq!(overlay.written(), Some(0.0));
+        overlay.env = Some(("on".to_owned(), 1.0));
+        assert_eq!(overlay.written(), Some(1.0));
         let haze = opts.iter_mut().find(|o| o.def.key == "heat_haze").unwrap();
         haze.env = None;
         assert_eq!(haze.written(), None);

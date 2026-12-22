@@ -34,7 +34,7 @@ state_path() {
 layout() {
     local target candidate
     root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-    if [[ -f $root/vodka.exe ]]; then
+    if [[ -f $root/larp.exe || -f $root/vodka.exe ]]; then
         bin=$root
         shaders=$root/shader-replace
     else
@@ -49,10 +49,15 @@ layout() {
         shaders=$LARP_SHADER_REPLACE
     fi
     shaders=$(linux_path "$shaders")
-    [[ -f $bin/vodka.exe && -r $bin/vodka.exe ]] ||
-        die "Missing $bin/vodka.exe. Extract the complete portable ZIP or build with bash linux/build.sh."
+    # Prefer this project's build, retaining older portable packages.
+    runtime_exe=$bin/larp.exe
+    if [[ ! -e $runtime_exe && -f $bin/vodka.exe ]]; then
+        runtime_exe=$bin/vodka.exe
+    fi
+    [[ -f $runtime_exe && -r $runtime_exe ]] ||
+        die "Missing $runtime_exe. Extract the complete portable ZIP or build with bash linux/build.sh."
     if [[ -n ${VODKA_EXPECTED_CORE:-} ]]; then
-        [[ $bin/vodka.exe == "$VODKA_EXPECTED_CORE" && ! -L $bin/vodka.exe ]] ||
+        [[ $runtime_exe == "$VODKA_EXPECTED_CORE" && ! -L $runtime_exe ]] ||
             die 'The selected runtime changed. Check the installation.'
     fi
     compiler=$bin/d3dcompiler_47.dll
@@ -136,7 +141,7 @@ check_wine_dll() {
     [[ -f $dll ]] || dll=$WINEPREFIX/drive_c/windows/system32/$1.dll
     if [[ ! -f $dll || ! -s $dll || ! -r $dll ]] || ! is_x64_pe "$dll" 2>/dev/null ||
         dd if="$dll" bs=16 skip=4 count=1 status=none | LC_ALL=C grep -aqFx 'Wine builtin DLL'; then
-        die "Missing native $1.dll. Configure x64 vkd3d-proton (D3D12) and DXVK (DXGI) in $WINEPREFIX or beside vodka.exe."
+        die "Missing native $1.dll. Configure x64 vkd3d-proton (D3D12) and DXVK (DXGI) in $WINEPREFIX or beside the runtime."
     fi
 }
 

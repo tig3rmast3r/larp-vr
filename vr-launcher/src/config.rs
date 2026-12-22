@@ -4,11 +4,75 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+const FOVEAL_SCALES: [i32; 5] = [0, 67, 77, 85, 100];
+
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 
 // Keep the runtime IDs independent of the order in the launcher's dropdowns.
 pub const FG_BACKENDS: [i32; 2] = [1, 0]; // OFA, DLSS
 pub const OFA_RESOLUTIONS: [i32; 2] = [25, 50];
+// Index 8 already selects the separate Nonlinear renderer (runtime mode 5).
+pub const ALTERNATE_AER_INDEX: i32 = 9;
+const ALTERNATE_AER_ID: i32 = 8;
+
+// Keep the legacy clamp for unknown IDs. Only an explicit 8 selects Alternate AER.
+fn stereo_index(mode: i32) -> i32 {
+    if mode == ALTERNATE_AER_ID { ALTERNATE_AER_INDEX } else { mode.clamp(0, 7) }
+}
+
+fn stereo_id(index: i32) -> i32 {
+    match index {
+        8 => 5,
+        ALTERNATE_AER_INDEX => ALTERNATE_AER_ID,
+        _ => index.clamp(0, 7),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlternateAer {
+    pub output: i32,
+    pub hybrid: bool,
+    pub resolution: i32,
+}
+
+impl Default for AlternateAer {
+    fn default() -> Self {
+        Self { output: 1, hybrid: false, resolution: 50 }
+    }
+}
+
+impl AlternateAer {
+    fn from_ini(vr: &HashMap<String, String>, previous: Self) -> Self {
+        let value = |key: &str| vr.get(key).and_then(|v| v.parse::<i32>().ok());
+        Self {
+            output: if value("alternate_output").unwrap_or(previous.output) == 2 { 2 } else { 1 },
+            hybrid: vr.get("alternate_hybrid").is_some_and(|v| v == "1"),
+            resolution: if value("alternate_resolution").unwrap_or(previous.resolution) == 25 { 25 } else { 50 },
+        }
+    }
+
+    pub fn output_index(self) -> i32 {
+        2 * i32::from(self.hybrid) + i32::from(self.output == 2)
+    }
+
+    pub fn from_indices(output: i32, resolution: i32) -> Self {
+        Self {
+            output: if matches!(output, 1 | 3) { 2 } else { 1 },
+            hybrid: matches!(output, 2 | 3),
+            resolution: OFA_RESOLUTIONS.get(resolution as usize).copied().unwrap_or(50),
+        }
+    }
+
+    fn merge(&mut self, vr: &HashMap<String, String>, ui: Self) {
+        let saved = Self::from_ini(vr, *self);
+        // The output rate and Hybrid flag are one dropdown choice. Never mix
+        // a new launcher selection with half of a concurrent F10 change.
+        let mode = if ui.output_index() == self.output_index() { saved } else { ui };
+        self.output = mode.output;
+        self.hybrid = mode.hybrid;
+        self.resolution = if ui.resolution == self.resolution { saved.resolution } else { ui.resolution };
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameGeneration {
@@ -72,15 +136,22 @@ pub struct LauncherConfig {
 
     // vr_settings.ini
     pub display_mode: i32,      // 0=VR (Head Tracked), 1..=4=3D Screen (Small/Med/Large/IMAX)
-    pub stereo_mode: i32,       // 0..=7
+    pub stereo_mode: i32,       // Launcher index; 8 = Nonlinear, 9 = Alternate AER
     pub reconstruction_framework: i32, // 0=AFW, 1=OSR
     pub framegen: FrameGeneration,
+    pub alternate: AlternateAer,
     pub fps_lock: i32,          // 0=Off, 1=1/2, 2=1/3, 3=1/4 (OFA)
     pub vfov: i32,              // 70..=110
     pub sharpness_pct: i32,     // 0..=100 (saved as 0.00..=1.00)
     pub skeletal_ik: i32,       // 0=Off, 1=Built-in IK, 2=External Mod
     pub motion_controls: bool,  // Controller Aim
     pub foveated_dlss_pct: i32, // 0 = Off (saved as 100), 20..=95 = box size %
+    pub foveal_scale_index: i32,
+    pub foveated_gi: bool,
+    pub nonlinear_gi: bool,
+    pub clarity_lod: bool,
+    pub clarity_history: bool,
+    pub clarity_periphery: bool,
     pub cheeky_periph_dlaa: bool,
     pub vrs_mode: i32,          // 0=Off, 1=Quality, 2=Balanced, 3=Performance
     pub adaptive_lod: i32,      // 0=Off, 1=Grass and clutter, 2=Grass, clutter + distance
@@ -117,8 +188,14 @@ pub struct LauncherConfig {
     pub mip_bias: i32,     // 0=auto-soft, 1=auto, 2=-1.0, 3=-1.5, 4=-2.0, 5=off
     pub dlss_preset: i32,  // 0=M (default), 1=K, 2=L
     pub ram_trim: i32,     // 0=auto, 1=always, 2=off
+    pub level_recenter: bool,
+    pub pitched_yaw: bool,
+    pub osr_cabin: bool,
     pub pose_export: bool, // LARP_VR_POSE_EXPORT=1
     pub skip_intro: bool,  // -- -skipToIIS
+    pub nonlinear_outer: i32, // 0=Mild (3/4), 1=Strong (1/2), 2=Extreme (1/4) -> LARP_MR_OUTER
+    pub nonlinear_grid: i32,  // 0=Columns (X only), 1=2D Grid (9-tile) -> LARP_MR_COLUMNS
+    pub nonlinear_gaze: bool, // LARP_MR_GAZE=1
 }
 
 impl Default for LauncherConfig {
@@ -131,12 +208,19 @@ impl Default for LauncherConfig {
             stereo_mode: 5,
             reconstruction_framework: 0,
             framegen: FrameGeneration::default(),
+            alternate: AlternateAer::default(),
             fps_lock: 1,
             vfov: 80,
             sharpness_pct: 40,
             skeletal_ik: 1,
             motion_controls: true,
             foveated_dlss_pct: 0,
+            foveal_scale_index: 0,
+            foveated_gi: false,
+            nonlinear_gi: false,
+            clarity_lod: false,
+            clarity_history: false,
+            clarity_periphery: false,
             cheeky_periph_dlaa: false,
             vrs_mode: 0,
             adaptive_lod: 2,
@@ -146,7 +230,7 @@ impl Default for LauncherConfig {
             dlss_nr_mode: 0,
             dlss_nr_style: 2,
             rt_mode: 1,
-            rt_per_eye: true,
+            rt_per_eye: false,
             console_profile: 0,
             perf_overlay: 1,
             ipd_mm: 63.0,
@@ -169,8 +253,14 @@ impl Default for LauncherConfig {
             mip_bias: 0,
             dlss_preset: 0,
             ram_trim: 0,
+            level_recenter: false,
+            pitched_yaw: false,
+            osr_cabin: false,
             pose_export: false,
             skip_intro: true,
+            nonlinear_outer: 0,
+            nonlinear_grid: 0,
+            nonlinear_gaze: false,
         }
     }
 }
@@ -302,13 +392,14 @@ fn update_ini_preserving(path: &Path, section_if_new: Option<&str>, updates: &[(
     fs::write(path, content).with_context(|| format!("write {}", path.display()))
 }
 
-pub const VR_RESOLUTIONS: [&str; 17] = [
+pub const VR_RESOLUTIONS: [&str; 18] = [
     "default",
     "1440x1080",
     "1600x1200",
     "1920x1776",
     "2304x2144",
     "2688x2496",
+    "2880x2672",
     "3072x2848",
     "3264x3024",
     "3456x3200",
@@ -322,28 +413,24 @@ pub const VR_RESOLUTIONS: [&str; 17] = [
     "auto",
 ];
 
-// F10 writes the shared picture setting. A subsequent flat launch may have
-// replaced it, in which case restore the launcher's separate VR preference.
-fn vr_resolution_from<'a>(picture: Option<&'a str>, saved: Option<&'a str>) -> Option<&'a str> {
-    picture.filter(|s| VR_RESOLUTIONS[1..].iter().any(|r| r.eq_ignore_ascii_case(s)))
-        .or_else(|| saved.filter(|s| !s.trim().is_empty()))
+// "default" is shared with flatscreen. Only a VR-specific preset in the
+// game's settings can supersede the launcher's last VR selection.
+fn picture_vr_index(picture: Option<&str>) -> Option<usize> {
+    let value = picture?.trim();
+    VR_RESOLUTIONS.iter().position(|r| r.eq_ignore_ascii_case(value)).filter(|&idx| idx != 0)
 }
 
-// F10 can change settings.ini while the launcher stays open. An explicit
-// change in the dropdown takes precedence over that file on the next launch.
-fn resolution_on_save(previous: &str, selected: usize, picture: Option<&str>) -> usize {
-    let Some(choice) = VR_RESOLUTIONS.get(selected) else { return 6 };
-    if !choice.eq_ignore_ascii_case(previous.trim()) {
-        return selected;
-    }
-    vr_resolution_from(picture, None)
-        .and_then(|value| VR_RESOLUTIONS.iter().position(|r| r.eq_ignore_ascii_case(value)))
-        .unwrap_or(selected)
+fn resolution_on_save(previous: &str, selected: i32, picture: Option<&str>) -> usize {
+    let index = |s: &str| VR_RESOLUTIONS.iter().position(|r| r.eq_ignore_ascii_case(s.trim()));
+    let old = index(previous).unwrap_or_else(|| index("3072x2848").unwrap());
+    let selected = usize::try_from(selected).ok().filter(|&i| i < VR_RESOLUTIONS.len()).unwrap_or(old);
+    if selected != old { return selected; }
+    picture_vr_index(picture).unwrap_or(selected)
 }
 
 pub fn sync_vr_resolution(previous: &str, selected: i32) -> usize {
     let pic = parse_ini_map(&find_settings_ini());
-    resolution_on_save(previous, selected as usize, pic.get("resolution").map(String::as_str))
+    resolution_on_save(previous, selected, pic.get("resolution").map(String::as_str))
 }
 
 pub const FLAT_RESOLUTIONS: [&str; 7] = [
@@ -436,6 +523,23 @@ fn reconstruction_from(vr: &HashMap<String, String>, previous: i32) -> i32 {
         .unwrap_or(previous)
 }
 
+// The separate nonlinear executable shares vr_settings.ini with the main
+// renderer. Keep unsupported options in the launcher while that EXE runs.
+fn regular_preferences(app: &Path) -> HashMap<String, String> {
+    let mut vr = parse_ini_map(&app.join("vr_settings.ini"));
+    let env = parse_ini_map(&app.join("launcher_env.ini"));
+    if env.get("regular_preferences_parked").is_some_and(|s| s == "1") {
+        for key in ["rt_per_eye", "reconstruction_framework", "framegen_backend",
+                    "framegen_multiplier", "ofa_resolution", "alternate_output",
+                    "alternate_hybrid", "alternate_resolution"] {
+            if let Some(value) = env.get(key) {
+                vr.insert(key.into(), value.clone());
+            }
+        }
+    }
+    vr
+}
+
 fn rt_per_eye_from(vr: &HashMap<String, String>, previous: bool) -> bool {
     match vr.get("rt_per_eye").map(String::as_str) {
         Some("0") => false,
@@ -446,28 +550,36 @@ fn rt_per_eye_from(vr: &HashMap<String, String>, previous: bool) -> bool {
 
 impl LauncherConfig {
     /// The launcher may stay open while F10 saves a change for the next run.
+    pub fn sync_rt_preference(&mut self, selected: bool) {
+        self.rt_per_eye = if selected == self.rt_per_eye {
+            rt_per_eye_from(&regular_preferences(&local_app_data_larp()), selected)
+        } else { selected };
+    }
+
     pub fn sync_vr_preferences(
-        &mut self, stereo: i32, selected: i32, rt_per_eye: bool,
-        framegen: FrameGeneration, kestrel_lock: i32,
+        &mut self, stereo: i32, selected: i32,
+        framegen: FrameGeneration, kestrel_lock: i32, alternate: AlternateAer,
     ) {
-        let vr = parse_ini_map(&local_app_data_larp().join("vr_settings.ini"));
+        let vr = regular_preferences(&local_app_data_larp());
+        self.alternate.merge(&vr, alternate);
+        let previous_mode = self.stereo_mode;
         self.stereo_mode = if stereo == self.stereo_mode {
             vr.get("stereo_mode")
                 .and_then(|v| v.parse::<i32>().ok())
-                .filter(|v| (0..=7).contains(v))
+                .filter(|v| (0..=ALTERNATE_AER_ID).contains(v))
+                .map(stereo_index)
+                .map(|mode| {
+                    if mode == 5 && parse_ini_map(&local_app_data_larp().join("launcher_env.ini"))
+                        .get("nonlinear_renderer").is_some_and(|v| v == "1") { 8 } else { mode }
+                })
                 .unwrap_or(stereo)
         } else {
-            stereo.clamp(0, 7)
+            stereo.clamp(0, ALTERNATE_AER_INDEX)
         };
         self.reconstruction_framework = if selected == self.reconstruction_framework {
             reconstruction_from(&vr, selected)
         } else {
             i32::from(selected == 1)
-        };
-        self.rt_per_eye = if rt_per_eye == self.rt_per_eye {
-            rt_per_eye_from(&vr, rt_per_eye)
-        } else {
-            rt_per_eye
         };
         // Backend and multiplier are a pair. Keep the externally saved pair
         // only if the corresponding AER controls were untouched.
@@ -480,13 +592,17 @@ impl LauncherConfig {
         if next.ofa_resolution == self.framegen.ofa_resolution {
             next.ofa_resolution = saved.ofa_resolution;
         }
+        let changed = (next.backend, next.multiplier) != (self.framegen.backend, self.framegen.multiplier);
         self.framegen = next;
         let saved_lock = vr.get("fps_lock").and_then(|v| v.parse::<i32>().ok())
             .filter(|v| (0..=3).contains(v)).unwrap_or(self.fps_lock);
         self.fps_lock = match self.stereo_mode {
+            5 if !changed && next.backend == 0 && saved_lock == 0 => 0,
             5 => next.multiplier - 1,
-            7 if kestrel_lock == self.fps_lock.clamp(1, 2) => saved_lock.clamp(1, 2),
-            7 => kestrel_lock.clamp(1, 2),
+            8 if previous_mode != 8 => parse_ini_map(&local_app_data_larp().join("launcher_env.ini"))
+                .get("nonlinear_lock").and_then(|v| v.parse::<i32>().ok()).unwrap_or(1).clamp(0, 2),
+            7 | 8 if kestrel_lock == self.fps_lock.clamp(1, 2) && saved_lock == 0 => 0,
+            7 | 8 => kestrel_lock.clamp(1, 2),
             _ => saved_lock,
         };
     }
@@ -528,7 +644,7 @@ impl LauncherConfig {
         }
 
         // vr_settings.ini
-        let vr = parse_ini_map(&app_dir.join("vr_settings.ini"));
+        let vr = regular_preferences(&app_dir);
         let get_i32 = |m: &HashMap<String, String>, k: &str, d: i32| {
             m.get(k).and_then(|v| v.parse::<i32>().ok()).unwrap_or(d)
         };
@@ -536,9 +652,10 @@ impl LauncherConfig {
             m.get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(d)
         };
         cfg.display_mode = get_i32(&vr, "display_mode", cfg.display_mode).clamp(0, 4);
-        cfg.stereo_mode = get_i32(&vr, "stereo_mode", cfg.stereo_mode).clamp(0, 7);
+        cfg.stereo_mode = stereo_index(get_i32(&vr, "stereo_mode", cfg.stereo_mode));
         cfg.reconstruction_framework = reconstruction_from(&vr, cfg.reconstruction_framework);
         cfg.framegen = FrameGeneration::from_ini(&vr, cfg.framegen);
+        cfg.alternate = AlternateAer::from_ini(&vr, cfg.alternate);
         cfg.fps_lock = get_i32(&vr, "fps_lock", cfg.fps_lock).clamp(0, 3);
         cfg.vfov = get_i32(&vr, "vfov", cfg.vfov).clamp(60, 120);
         cfg.sharpness_pct = (get_f32(&vr, "sharpness", cfg.sharpness_pct as f32 / 100.0) * 100.0)
@@ -552,6 +669,13 @@ impl LauncherConfig {
         } else {
             raw_fov_pct.clamp(20, 95)
         };
+        let scale = get_i32(&vr, "foveal_scale", 0);
+        cfg.foveal_scale_index = FOVEAL_SCALES.iter().position(|&n| n == scale).unwrap_or(0) as i32;
+        cfg.foveated_gi = get_i32(&vr, "foveated_gi", 0) != 0;
+        cfg.nonlinear_gi = get_i32(&vr, "nonlinear_gi", 0) != 0;
+        cfg.clarity_lod = get_i32(&vr, "clarity_lod", 0) != 0;
+        cfg.clarity_history = get_i32(&vr, "clarity_history", 0) != 0;
+        cfg.clarity_periphery = get_i32(&vr, "clarity_periphery", 0) != 0;
         cfg.cheeky_periph_dlaa = get_i32(&vr, "cheeky_periph_dlaa", 0) != 0;
         cfg.vrs_mode = get_i32(&vr, "vrs_mode", cfg.vrs_mode).clamp(0, 3);
         cfg.adaptive_lod = get_i32(&vr, "adaptive_lod", cfg.adaptive_lod).clamp(0, 2);
@@ -639,11 +763,11 @@ impl LauncherConfig {
 
         // launcher_env.ini
         let env = parse_ini_map(&app_dir.join("launcher_env.ini"));
-        if let Some(v) = vr_resolution_from(
-            pic.get("resolution").map(String::as_str),
-            env.get("vr_resolution").map(String::as_str),
-        ) {
-            cfg.vr_resolution = v.to_owned();
+        if picture_vr_index(pic.get("resolution").map(String::as_str)).is_none()
+            && let Some(v) = env.get("vr_resolution")
+            && !v.trim().is_empty()
+        {
+            cfg.vr_resolution = v.clone();
         }
         if let Some(v) = env.get("flat_resolution")
             && !v.trim().is_empty()
@@ -653,14 +777,26 @@ impl LauncherConfig {
         if cfg.console_profile == 0 && get_i32(&env, "graphics_preset", 0) == 1 {
             cfg.console_profile = 2;
         }
+        if cfg.stereo_mode == 5 && get_i32(&env, "nonlinear_renderer", 0) == 1 {
+            cfg.stereo_mode = 8;
+        }
         cfg.roomstep = get_i32(&env, "roomstep", 1) != 0;
         cfg.veh_tilt_pct = get_i32(&env, "veh_tilt_pct", 100).clamp(0, 100);
         cfg.defer_lists = get_i32(&env, "defer_lists", 0).clamp(0, 2);
         cfg.mip_bias = get_i32(&env, "mip_bias", 0).clamp(0, 5);
         cfg.dlss_preset = get_i32(&env, "dlss_preset", 0).clamp(0, 2);
         cfg.ram_trim = get_i32(&env, "ram_trim", 0).clamp(0, 2);
+        cfg.level_recenter = get_i32(&env, "level_recenter", 0) == 1;
+        cfg.pitched_yaw = get_i32(&env, "pitched_yaw", 0) == 1;
+        cfg.osr_cabin = get_i32(&env, "osr_cabin", 0) == 1;
         cfg.pose_export = get_i32(&env, "pose_export", 0) != 0;
         cfg.skip_intro = get_i32(&env, "skip_intro", 1) != 0;
+        if cfg.stereo_mode == 8 {
+            cfg.fps_lock = get_i32(&env, "nonlinear_lock", 1).clamp(0, 2);
+        }
+        cfg.nonlinear_outer = get_i32(&env, "nonlinear_outer", 0).clamp(0, 2);
+        cfg.nonlinear_grid = get_i32(&env, "nonlinear_grid", 0).clamp(0, 1);
+        cfg.nonlinear_gaze = get_i32(&env, "nonlinear_gaze", 0) != 0;
 
         cfg
     }
@@ -680,22 +816,27 @@ impl LauncherConfig {
             let _ = fs::write(app_dir.join("game_path.txt"), format!("{s}\r\n"));
         }
 
+        let nonlinear = self.stereo_mode == 8;
+        let env_path = app_dir.join("launcher_env.ini");
+        let prev_env = parse_ini_map(&env_path);
+        // The legacy Nonlinear F10 writer can drop unknown VR keys. Restore
+        // them before clearing the parked flag, even when returning via AFW.
+        let restore_alternate = !nonlinear
+            && prev_env.get("regular_preferences_parked").is_some_and(|v| v == "1");
+        let active_fg = if nonlinear { FrameGeneration::default() } else { self.framegen };
         let vr_path = app_dir.join("vr_settings.ini");
         let prev_profile = parse_ini_map(&vr_path)
             .get("console_profile")
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(0);
 
-        update_ini_preserving(
-            &vr_path,
-            None,
-            &[
+        let mut vr_updates = vec![
                 ("display_mode", self.display_mode.clamp(0, 4).to_string()),
-                ("stereo_mode", self.stereo_mode.to_string()),
-                ("reconstruction_framework", self.reconstruction_framework.to_string()),
-                ("framegen_backend", self.framegen.backend.to_string()),
-                ("framegen_multiplier", self.framegen.multiplier.to_string()),
-                ("ofa_resolution", self.framegen.ofa_resolution.to_string()),
+                ("stereo_mode", stereo_id(self.stereo_mode).to_string()),
+                ("reconstruction_framework", (if nonlinear { 0 } else { self.reconstruction_framework }).to_string()),
+                ("framegen_backend", active_fg.backend.to_string()),
+                ("framegen_multiplier", active_fg.multiplier.to_string()),
+                ("ofa_resolution", active_fg.ofa_resolution.to_string()),
                 ("fps_lock", self.fps_lock.to_string()),
                 ("vfov", self.vfov.to_string()),
                 ("sharpness", format!("{:.2}", self.sharpness_pct as f32 / 100.0)),
@@ -709,6 +850,12 @@ impl LauncherConfig {
                         self.foveated_dlss_pct.clamp(20, 95).to_string()
                     },
                 ),
+                ("foveal_scale", FOVEAL_SCALES.get(self.foveal_scale_index as usize).unwrap_or(&0).to_string()),
+                ("foveated_gi", i32::from(self.foveated_gi).to_string()),
+                ("nonlinear_gi", i32::from(self.nonlinear_gi).to_string()),
+                ("clarity_lod", i32::from(self.clarity_lod).to_string()),
+                ("clarity_history", i32::from(self.clarity_history).to_string()),
+                ("clarity_periphery", i32::from(self.clarity_periphery).to_string()),
                 ("cheeky_periph_dlaa", i32::from(self.cheeky_periph_dlaa).to_string()),
                 ("vrs_mode", self.vrs_mode.to_string()),
                 ("adaptive_lod", self.adaptive_lod.to_string()),
@@ -718,13 +865,20 @@ impl LauncherConfig {
                 ("dlss_nr_mode", self.dlss_nr_mode.to_string()),
                 ("dlss_nr_style", self.dlss_nr_style.to_string()),
                 ("rt_mode", self.rt_mode.to_string()),
-                ("rt_per_eye", i32::from(self.rt_per_eye).to_string()),
+                ("rt_per_eye", i32::from(!nonlinear && self.rt_per_eye).to_string()),
                 ("console_profile", self.console_profile.to_string()),
                 ("perf_overlay", self.perf_overlay.to_string()),
                 ("ipd_mm", format!("{:.1}", self.ipd_mm)),
                 ("world_scale", format!("{:.2}", self.world_scale)),
-            ],
-        )?;
+        ];
+        if self.stereo_mode == ALTERNATE_AER_INDEX || restore_alternate {
+            vr_updates.extend([
+                ("alternate_output", self.alternate.output.to_string()),
+                ("alternate_hybrid", i32::from(self.alternate.hybrid).to_string()),
+                ("alternate_resolution", self.alternate.resolution.to_string()),
+            ]);
+        }
+        update_ini_preserving(&vr_path, None, &vr_updates)?;
 
         let upscaler = UPSCALERS
             .get(self.upscaler as usize)
@@ -788,8 +942,7 @@ impl LauncherConfig {
             .unwrap_or("default")
             .to_string();
 
-        let env_path = app_dir.join("launcher_env.ini");
-        let prev_legacy = parse_ini_map(&env_path)
+        let prev_legacy = prev_env
             .get("graphics_preset")
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(0);
@@ -829,14 +982,32 @@ impl LauncherConfig {
                 ("vr_resolution", self.vr_resolution.trim().to_string()),
                 ("flat_resolution", self.flat_resolution.trim().to_string()),
                 ("graphics_preset", "0".to_string()),
+                ("regular_preferences_parked", i32::from(nonlinear).to_string()),
+                ("rt_per_eye", i32::from(self.rt_per_eye).to_string()),
+                ("reconstruction_framework", self.reconstruction_framework.to_string()),
+                ("framegen_backend", self.framegen.backend.to_string()),
+                ("framegen_multiplier", self.framegen.multiplier.to_string()),
+                ("ofa_resolution", self.framegen.ofa_resolution.to_string()),
+                ("alternate_output", self.alternate.output.to_string()),
+                ("alternate_hybrid", i32::from(self.alternate.hybrid).to_string()),
+                ("alternate_resolution", self.alternate.resolution.to_string()),
+                ("nonlinear_lock", if self.stereo_mode == 8 { self.fps_lock.clamp(0, 2).to_string() }
+                    else { prev_env.get("nonlinear_lock").cloned().unwrap_or_else(|| "1".into()) }),
+                ("nonlinear_renderer", i32::from(self.stereo_mode == 8).to_string()),
                 ("roomstep", if self.roomstep { "1" } else { "0" }.to_string()),
                 ("veh_tilt_pct", self.veh_tilt_pct.to_string()),
                 ("defer_lists", self.defer_lists.to_string()),
                 ("mip_bias", self.mip_bias.to_string()),
                 ("dlss_preset", self.dlss_preset.to_string()),
                 ("ram_trim", self.ram_trim.to_string()),
+                ("level_recenter", i32::from(self.level_recenter).to_string()),
+                ("pitched_yaw", i32::from(self.pitched_yaw).to_string()),
+                ("osr_cabin", i32::from(self.osr_cabin).to_string()),
                 ("pose_export", if self.pose_export { "1" } else { "0" }.to_string()),
                 ("skip_intro", if self.skip_intro { "1" } else { "0" }.to_string()),
+                ("nonlinear_outer", self.nonlinear_outer.clamp(0, 2).to_string()),
+                ("nonlinear_grid", self.nonlinear_grid.clamp(0, 1).to_string()),
+                ("nonlinear_gaze", i32::from(self.nonlinear_gaze).to_string()),
             ],
         )?;
 
@@ -875,15 +1046,14 @@ mod tests {
 
     fn isolated_preferences(label: &str) -> Option<(PathBuf, PathBuf)> {
         // Isolate both settings roots and the per-process environment.
-        const CHILD: &str = "LARP_TEST_RT_PREFERENCES";
+        const CHILD: &str = "LARP_TEST_FG_PREFERENCES";
         if std::env::var_os(CHILD).is_none() {
             let root = std::env::temp_dir().join(format!("larp-vr-prefs-{label}-{}", std::process::id()));
             fs::create_dir(&root).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
                 .env(CHILD, &root)
-                .env("LOCALAPPDATA", &root)
-                .env("LARP_DATA_DIR", root.join("data"))
+                .env("LOCALAPPDATA", &root).env_remove("LARP_DATA_DIR")
                 .output().unwrap();
             fs::remove_dir_all(&root).unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -894,38 +1064,123 @@ mod tests {
 
         let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
         assert_eq!(local_app_data_larp(), root.join("larp"));
-        assert_eq!(data_dir(), root.join("data"));
+        assert!(find_settings_ini().starts_with(root.join("larp").join("data")));
         Some((root, local_app_data_larp().join("vr_settings.ini")))
     }
 
     #[test]
-    fn rt_per_eye_roundtrip_keeps_deferred_preference_and_reads_f10_changes() {
-        let Some((root, path)) = isolated_preferences("rt") else { return };
-        update_ini_preserving(&path, None, &[("stereo_mode", "3".into())]).unwrap();
+    fn alternate_aer_keeps_legacy_modes_and_merges_live_f10_changes() {
+        for mode in 0..=7 { assert_eq!(stereo_index(mode), mode); }
+        assert_eq!(stereo_index(8), ALTERNATE_AER_INDEX);
+        assert_eq!(stereo_index(9), 7);
+        assert_eq!(stereo_index(-1), 0);
+        let Some((root, path)) = isolated_preferences("alternate") else { return };
+        update_ini_preserving(&path, None, &[
+            ("stereo_mode", "5".into()), ("ofxr_mode", "2".into()), ("fps_lock", "2".into()),
+            ("framegen_backend", "1".into()), ("framegen_multiplier", "3".into()),
+            ("ofa_resolution", "25".into()),
+        ]).unwrap();
         let mut cfg = LauncherConfig::load();
         cfg.install_dir = root;
         cfg.game_dir.clear();
-        assert!(cfg.rt_per_eye);
-        cfg.defer_lists = 2;
-        for enabled in [false, true] {
-            cfg.sync_vr_preferences(3, 0, enabled, cfg.framegen, cfg.fps_lock);
-            cfg.save_for_mode(true).unwrap();
-            let saved = LauncherConfig::load();
-            assert_eq!(saved.rt_per_eye, enabled);
-            assert_eq!(parse_ini_map(&path)["rt_per_eye"], i32::from(enabled).to_string());
-            assert_eq!(saved.defer_lists, 2);
+        let aer = cfg.framegen;
+        assert_eq!(cfg.alternate, AlternateAer::default());
+        cfg.save().unwrap();
+        assert!(!parse_ini_map(&path).contains_key("alternate_output"));
+        assert!(!parse_ini_map(&path).contains_key("alternate_hybrid"));
+        // F10 enabled the mode while the launcher was open.
+        update_ini_preserving(&path, None, &[
+            ("stereo_mode", "8".into()), ("alternate_output", "2".into()),
+            ("alternate_resolution", "25".into()),
+        ]).unwrap();
+        cfg.sync_vr_preferences(5, 0, aer, 2, cfg.alternate);
+        assert_eq!(cfg.stereo_mode, ALTERNATE_AER_INDEX);
+        assert_eq!(cfg.alternate, AlternateAer::from_indices(1, 0));
+        // F10 selects Hybrid 2x while the launcher changes just resolution.
+        update_ini_preserving(&path, None, &[("alternate_hybrid", "1".into())]).unwrap();
+        cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, aer, 2, AlternateAer::from_indices(1, 1));
+        assert_eq!(cfg.alternate, AlternateAer::from_indices(3, 1));
+        cfg.save().unwrap();
+        // F10 selects Hybrid 1x and 25%. The launcher explicitly chooses OFA 2x.
+        // Both components come from the dropdown, the independent size from F10.
+        update_ini_preserving(&path, None, &[
+            ("alternate_output", "1".into()), ("alternate_resolution", "25".into()),
+        ]).unwrap();
+        cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, aer, 2, AlternateAer::from_indices(1, 1));
+        assert_eq!(cfg.alternate, AlternateAer::from_indices(1, 0));
+        cfg.save().unwrap();
+        update_ini_preserving(&path, None, &[("alternate_resolution", "50".into())]).unwrap();
+        cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, aer, 2, AlternateAer::from_indices(0, 0));
+        assert_eq!(cfg.alternate, AlternateAer::default());
+        cfg.save().unwrap();
+        for (index, output, hybrid) in [(0, "1", "0"), (1, "2", "0"), (2, "1", "1"), (3, "2", "1")] {
+            for size in 0..=1 {
+                let ui = AlternateAer::from_indices(index, size);
+                cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, aer, 2, ui);
+                cfg.save_for_mode(true).unwrap();
+                let saved = LauncherConfig::load();
+                assert_eq!(saved.stereo_mode, ALTERNATE_AER_INDEX);
+                assert_eq!(saved.alternate, ui);
+                assert_eq!(saved.alternate.output_index(), index);
+                assert_eq!((saved.framegen, saved.fps_lock), (aer, 2));
+                let ini = parse_ini_map(&path);
+                assert_eq!(ini["stereo_mode"], "8");
+                assert_eq!(ini["ofxr_mode"], "2");
+                assert_eq!(ini["alternate_output"], output);
+                assert_eq!(ini["alternate_hybrid"], hybrid);
+            }
         }
-        update_ini_preserving(&path, None, &[("rt_per_eye", "0".into()), ("stereo_mode", "2".into())]).unwrap();
-        cfg.sync_vr_preferences(3, 1, true, cfg.framegen, cfg.fps_lock);
-        assert_eq!(cfg.stereo_mode, 2);
-        assert!(!cfg.rt_per_eye);
-        assert_eq!(cfg.reconstruction_framework, 1);
-        cfg.sync_vr_preferences(5, 1, false, cfg.framegen, cfg.fps_lock);
-        assert_eq!(cfg.stereo_mode, 5);
-        cfg.save_for_mode(false).unwrap();
-        let flat = LauncherConfig::load();
-        assert!(!flat.rt_per_eye);
-        assert_eq!(flat.defer_lists, 2);
+        // Nonlinear and Alternate have distinct launcher indices but share the INI.
+        cfg.sync_vr_preferences(8, 0, aer, 1, cfg.alternate);
+        cfg.save().unwrap();
+        assert_eq!(parse_ini_map(&path)["stereo_mode"], "5");
+        assert_eq!(LauncherConfig::load().stereo_mode, 8);
+        cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, aer, 1, cfg.alternate);
+        cfg.save().unwrap();
+        let saved = LauncherConfig::load();
+        assert_eq!(saved.stereo_mode, ALTERNATE_AER_INDEX);
+        assert_eq!(saved.framegen, aer);
+        assert_eq!(saved.alternate, cfg.alternate);
+        update_ini_preserving(&path, None, &[
+            ("alternate_output", "4".into()), ("alternate_resolution", "75".into()), ("alternate_hybrid", "2".into()),
+        ]).unwrap();
+        assert_eq!(LauncherConfig::load().alternate, AlternateAer::default());
+    }
+
+    #[test]
+    fn alternate_aer_survives_nonlinear_f10_and_a_return_via_regular_afw() {
+        let Some((root, path)) = isolated_preferences("alternate-nonlinear") else { return };
+        let mut cfg = LauncherConfig::load();
+        cfg.install_dir = root;
+        cfg.game_dir.clear();
+        let hybrid = AlternateAer::from_indices(3, 0); // Hybrid 2x, 25%
+        cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, cfg.framegen, 1, hybrid);
+        cfg.save().unwrap();
+        cfg.sync_vr_preferences(8, 0, cfg.framegen, 1, hybrid);
+        cfg.save().unwrap();
+
+        // Simulate the legacy F10 writer dropping the three unrecognized keys.
+        let original = fs::read_to_string(&path).unwrap();
+        let filtered = original.lines()
+            .filter(|line| !line.trim_start().starts_with("alternate_"))
+            .collect::<Vec<_>>().join("
+");
+        fs::write(&path, filtered).unwrap();
+        let mut resumed = LauncherConfig::load();
+        resumed.install_dir = cfg.install_dir;
+        resumed.game_dir.clear();
+        assert_eq!(resumed.stereo_mode, 8);
+        assert_eq!(resumed.alternate, hybrid);
+
+        resumed.sync_vr_preferences(5, 0, resumed.framegen, 1, resumed.alternate);
+        resumed.save().unwrap();
+        let ini = parse_ini_map(&path);
+        assert_eq!(ini["alternate_output"], "2");
+        assert_eq!(ini["alternate_hybrid"], "1");
+        assert_eq!(ini["alternate_resolution"], "25");
+        let regular = LauncherConfig::load();
+        assert_eq!(regular.stereo_mode, 5);
+        assert_eq!(regular.alternate, hybrid);
     }
 
     #[test]
@@ -978,14 +1233,14 @@ mod tests {
         assert_eq!(cfg.framegen, FrameGeneration { multiplier: 3, ..FrameGeneration::default() });
 
         for fg in [FrameGeneration::from_indices(1, 1, 1), FrameGeneration::from_indices(0, 2, 0)] {
-            cfg.sync_vr_preferences(5, 1, true, fg, 1);
+            cfg.sync_vr_preferences(5, 1, fg, 1, cfg.alternate);
             cfg.save_for_mode(true).unwrap();
             let saved = LauncherConfig::load();
             assert_eq!(saved.framegen, fg);
             assert_eq!(saved.fps_lock, fg.multiplier - 1);
         }
         let ofa = cfg.framegen;
-        cfg.sync_vr_preferences(7, 1, true, ofa, 1);
+        cfg.sync_vr_preferences(7, 1, ofa, 1, cfg.alternate);
         cfg.save_for_mode(false).unwrap();
         let hybrid = LauncherConfig::load();
         assert_eq!(hybrid.framegen, ofa);
@@ -995,12 +1250,144 @@ mod tests {
             ("framegen_backend", "1".into()), ("framegen_multiplier", "3".into()),
             ("ofa_resolution", "75".into()),
         ]).unwrap();
-        cfg.sync_vr_preferences(7, 1, true, ofa, 1);
+        cfg.sync_vr_preferences(7, 1, ofa, 1, cfg.alternate);
         cfg.save().unwrap();
         let saved = LauncherConfig::load();
         assert_eq!(saved.stereo_mode, 2);
         assert_eq!(saved.fps_lock, 0);
         assert_eq!(saved.framegen, FrameGeneration::from_indices(0, 1, 1));
+    }
+
+    #[test]
+    fn nonlinear_uses_legacy_providers_and_restores_regular_choices() {
+        let Some((root, path)) = isolated_preferences("nonlinear") else { return };
+        let mut c = LauncherConfig::load();
+        c.install_dir = root;
+        c.game_dir.clear();
+        assert!(!c.level_recenter && !c.pitched_yaw && !c.osr_cabin && !c.rt_per_eye);
+        c.level_recenter = true;
+        c.pitched_yaw = true;
+        c.osr_cabin = true;
+        c.rt_per_eye = true;
+        let ofa = FrameGeneration { backend: 1, multiplier: 4, ofa_resolution: 25 };
+        c.sync_vr_preferences(5, 1, ofa, 1, c.alternate);
+        c.save().unwrap();
+        c.sync_vr_preferences(8, 1, ofa, 2, c.alternate);
+        c.save().unwrap();
+        let active = parse_ini_map(&path);
+        for key in ["rt_per_eye", "reconstruction_framework", "framegen_backend"] {
+            assert_eq!(active[key], "0");
+        }
+        assert_eq!(active["fps_lock"], "1");
+        let mut saved = LauncherConfig::load();
+        assert_eq!(saved.stereo_mode, 8);
+        assert!(saved.level_recenter && saved.pitched_yaw && saved.osr_cabin && saved.rt_per_eye);
+        saved.sync_vr_preferences(5, 1, saved.framegen, 1, saved.alternate);
+        assert_eq!(saved.framegen, ofa);
+        assert_eq!(saved.reconstruction_framework, 1);
+        assert_eq!(saved.fps_lock, 3);
+    }
+
+    #[test]
+    fn clarity_round_trip() {
+        // Run saves in a child with its own profile, including picture and launcher settings.
+        const FIXTURE: &str = "LARP_TEST_CLARITY_DIR";
+        let Some(dir) = std::env::var_os(FIXTURE) else {
+            let dir = std::env::temp_dir().join(format!("larp-clarity-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("LOCALAPPDATA", &dir).env_remove("LARP_DATA_DIR")
+                .env(FIXTURE, &dir)
+                .arg("clarity_round_trip")
+                .status().unwrap();
+            fs::remove_dir_all(dir).unwrap();
+            assert!(status.success());
+            return;
+        };
+        let app = PathBuf::from(dir).join("larp");
+        assert_eq!(local_app_data_larp(), app);
+        fs::create_dir(&app).unwrap();
+        let ini = app.join("vr_settings.ini");
+        fs::write(&ini, "stereo_mode = 5\nfoveated_dlss_pct = 35\nvrs_mode = 0\ncustom_key = keep\n").unwrap();
+        let mut cfg = LauncherConfig::load();
+        cfg.install_dir = app.clone();
+        cfg.game_dir.clear();
+        assert_eq!(cfg.foveal_scale_index, 0);
+        assert!(!cfg.nonlinear_gi && !cfg.foveated_gi && !cfg.clarity_lod && !cfg.clarity_history && !cfg.clarity_periphery);
+        for mode in [8, 5, 7, 8, 5] {
+            cfg.stereo_mode = mode;
+            cfg.save_for_mode(true).unwrap();
+            assert_eq!(LauncherConfig::load().stereo_mode, mode);
+            assert_eq!(parse_ini_map(&ini)["stereo_mode"].parse::<i32>().unwrap(), if mode == 8 { 5 } else { mode });
+        }
+        for (idx, pct) in [0, 67, 77, 85, 100].into_iter().enumerate() {
+            for mask in 0..32 {
+                cfg.foveal_scale_index = idx as i32;
+                cfg.foveated_gi = mask & 1 != 0;
+                cfg.nonlinear_gi = mask & 16 != 0;
+                cfg.clarity_lod = mask & 2 != 0;
+                cfg.clarity_history = mask & 4 != 0;
+                cfg.clarity_periphery = mask & 8 != 0;
+                cfg.save().unwrap();
+                let raw = parse_ini_map(&ini);
+                assert_eq!(raw["foveal_scale"], pct.to_string());
+                assert_eq!(raw["custom_key"], "keep");
+                let saved = LauncherConfig::load();
+                assert_eq!((saved.stereo_mode, saved.foveated_dlss_pct, saved.vrs_mode), (5, 35, 0));
+                assert_eq!(saved.foveal_scale_index, cfg.foveal_scale_index);
+                assert_eq!(saved.foveated_gi, cfg.foveated_gi);
+                assert_eq!(saved.nonlinear_gi, cfg.nonlinear_gi);
+                assert_eq!(saved.clarity_lod, cfg.clarity_lod);
+                assert_eq!(saved.clarity_history, cfg.clarity_history);
+                assert_eq!(saved.clarity_periphery, cfg.clarity_periphery);
+            }
+        }
+        fs::write(&ini, "foveal_scale = 999\n").unwrap();
+        assert_eq!(LauncherConfig::load().foveal_scale_index, 0);
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+
+    #[test]
+    fn live_vr_preset_yields_to_an_explicit_launcher_change() {
+        let idx = |v| picture_vr_index(Some(v)).unwrap();
+        let old = "3072x2848";
+        let live = Some("2880X2672");
+        assert_eq!(resolution_on_save(old, idx(old) as i32, live), idx("2880x2672"));
+        assert_eq!(resolution_on_save(old, 0, live), 0);
+        assert_eq!(resolution_on_save(old, -1, None), idx(old));
+        assert_eq!(resolution_on_save(old, idx(old) as i32, Some("auto")), idx("auto"));
+        assert_eq!(resolution_on_save("auto", idx("auto") as i32, live), idx("2880x2672"));
+        assert_eq!(resolution_on_save("auto", idx(old) as i32, Some("auto")), idx(old));
+        assert_eq!(resolution_on_save("auto", idx("auto") as i32, Some("2560x1440")), idx("auto"));
+        for flat in FLAT_RESOLUTIONS {
+            assert_eq!(resolution_on_save(old, idx(old) as i32, Some(flat)), idx(old));
+        }
+    }
+
+    #[test]
+    fn relative_data_override_is_shared_with_settings_lookup() {
+        const FIXTURE: &str = "LARP_PR_TEST_ROOT";
+        if let Some(root) = std::env::var_os(FIXTURE) {
+            let path = PathBuf::from(root).join("profile/7952987A/settings.ini");
+            assert_eq!(find_settings_ini(), path);
+            assert_eq!(LauncherConfig::load().vr_resolution, "2880x2672");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("larp-pr-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(root.join("profile/7952987A")).unwrap();
+        fs::create_dir(root.join("larp")).unwrap();
+        fs::write(root.join("profile/7952987A/settings.ini"), "resolution = 2880x2672\n").unwrap();
+        fs::write(root.join("larp/launcher_env.ini"), "vr_resolution = 3072x2848\n").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(&root).env(FIXTURE, &root).env("LOCALAPPDATA", &root)
+            .env("LARP_DATA_DIR", "profile").arg("relative_data_override_is_shared").status().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
     }
 
     #[test]
@@ -1017,26 +1404,5 @@ mod tests {
             vr.insert("reconstruction_framework".into(), "0".into());
             assert_eq!(reconstruction_from(&vr, 1), 0);
         }
-    }
-
-    #[test]
-    fn headset_resolution_survives_flat_launch_and_respects_f10_changes() {
-        assert_eq!(vr_resolution_from(Some("auto"), Some("3072x2848")), Some("auto"));
-        assert_eq!(vr_resolution_from(Some("2560x1440"), Some("auto")), Some("auto"));
-        assert_eq!(vr_resolution_from(Some("3072x2848"), Some("auto")), Some("3072x2848"));
-        assert_eq!(vr_resolution_from(None, None), None);
-        assert!(!FLAT_RESOLUTIONS.contains(&"auto"));
-    }
-
-    #[test]
-    fn open_launcher_preserves_f10_resolution_unless_dropdown_changed() {
-        let index = |s: &str| VR_RESOLUTIONS.iter().position(|&r| r == s).unwrap();
-        let auto = index("auto");
-        let fixed = index("3072x2848");
-        assert_eq!(resolution_on_save("3072x2848", fixed, Some("auto")), auto);
-        assert_eq!(resolution_on_save("auto", auto, Some("3072x2848")), fixed);
-        assert_eq!(resolution_on_save("auto", fixed, Some("auto")), fixed);
-        assert_eq!(resolution_on_save("auto", auto, Some("2560x1440")), auto);
-        assert_eq!(resolution_on_save("auto", auto, None), auto);
     }
 }

@@ -1,9 +1,9 @@
 # OFA stereo provider
 
-This x64 D3D12 provider interpolates completed, HUD-free stereo pairs. It runs
-NVIDIA Optical Flow at the Medium preset, with 25% or 50% input dimensions.
-The 2×, 3× and 4× modes share a single flow calculation per eye for all
-intermediate fractions. The original frame stays under host control.
+This x64 D3D12 provider interpolates HUD-free stereo pairs or one eye at a
+time. NVIDIA Optical Flow runs at the Medium preset with 25% or 50% input
+dimensions. All intermediate fractions reuse one flow calculation for each
+submitted eye. The host controls the final presentation of the real frame.
 
 ## Build and check
 
@@ -19,6 +19,7 @@ pushd "%TEMP%\larp-ofa"
 fxc.exe /nologo /T vs_5_1 /E FullscreenTriangleVS /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect /Vn TriangleShader /Fh triangle.h "%SOURCE%ofa.hlsl"
 fxc.exe /nologo /T cs_5_1 /E PackNvidiaFlowInput /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect /Vn PackShader /Fh pack.h "%SOURCE%ofa.hlsl"
 fxc.exe /nologo /T ps_5_1 /E SynthesizeNvidiaMidpointPS /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect /Vn SynthesizeShader /Fh synthesize.h "%SOURCE%ofa.hlsl"
+fxc.exe /nologo /T ps_5_1 /E SynthesizeHybridNvidiaMidpointPS /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /D XRFG_HYBRID_NO_DEPTH_SEARCH=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect /Vn HybridShader /Fh hybrid.h "%SOURCE%hybrid.hlsl"
 set "OPTIONS=/nologo /std:c++20 /utf-8 /EHsc /MD /O2 /DNDEBUG /DNOMINMAX /DWIN32_LEAN_AND_MEAN"
 cl %OPTIONS% /I. /LD "%SOURCE%adapter.cpp" /Fe:ofxr_ofa.dll /link d3d12.lib /OPT:REF,ICF /Brepro
 cl %OPTIONS% "%SOURCE%tests.cpp" ofxr_ofa.lib /Fe:ofa_tests.exe
@@ -26,28 +27,62 @@ cl %OPTIONS% "%SOURCE%tests.cpp" ofxr_ofa.lib /Fe:ofa_tests.exe
 popd
 ```
 
-This compiles the three shaders, embeds them in `ofxr_ofa.dll` and runs
-the CPU tests. These cover the six valid modes, argument rejection, input
-geometry, interpolation fractions, repeated frames and history discontinuities.
+This compiles the four shaders, embeds them in `ofxr_ofa.dll` and runs
+the CPU tests. They cover six stereo and four single-eye configurations,
+input validation, render target indexing, interpolation fractions, repeated
+frames and separate history discontinuities for each eye.
 Place the resulting DLL beside the host executable for testing. At runtime the
 provider loads `nvofapi64.dll` from the system directory. It requires a compatible
 NVIDIA GPU and driver. Unsupported devices return an error so the host can keep
-presenting the reconstructed pair.
+presenting real images.
 
-Startup and teardown use one FIFO worker. Changing the multiplier or scale
-retires both previous driver contexts before the next pair initializes.
+Startup and teardown use one FIFO worker. Changing the multiplier, scale
+or number of eyes retires the old handle's contexts before initialization.
 The worker waits for the last GPU use, unregisters buffers in reverse order,
 then releases textures before destroying each context. The display thread
 continues with real pairs during these transitions.
 
 ## Integration
 
-Use the two exports in [abi.h](abi.h). One handle belongs to one display thread.
-The caller supplies a direct queue and two single-slice RGBA8 textures. Each
-successful submission copies both inputs into owned history, then orders packing,
-OFA and composition on GPU fences. The caller must retire its display fence
-before the next submission or destruction. Never hold a borrowed output across a
-new submission. Keep the HUD and the final headset pose outside interpolation.
+The [ABI](abi.h) keeps both frame and result structures at 64 bytes.
+Use one display thread per handle. Start each handle at null and release it
+with `ofxr_ofa_destroy_v1`. Inputs and outputs are single-slice RGBA8 textures
+in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE` on a direct queue.
+
+- `ofxr_ofa_submit_v1` takes the left and right eyes together and returns stereo
+  pairs in `pairs[k][0]` and `pairs[k][1]`. It supports 2×, 3× and 4×.
+- `ofxr_ofa_submit_eye_v1` takes one real eye in `color[0]`. Set `color[1]`
+  to null. Use **two distinct handles**, one for each physical eye. Each owns
+  one optical flow context, two history images and its own output textures.
+  Results occupy `pairs[k][0]` only. The other column remains null. The 2×
+  mode returns the halfway image. The 4× mode returns quarter, half and
+  three-quarter images in that order. A 3× request is invalid for this call.
+- `ofxr_ofa_submit_hybrid_eye_v1` has the same mono timing. Its optional
+  40-byte guide describes the fresh eye's corrected SR motion field in
+  non-pixel shader resource state. The provider reads it directly on the
+  same queue and restores its state before signaling. The source remains
+  leased through the display fence. A missing or unsuitable guide uses
+  ordinary optical interpolation on the same history.
+
+Hybrid uses the OFXR NVIDIA single-direction shader without a depth search.
+The host validates the intervening eye and pose tag against the pair actually
+presented. Raw motion from the previous opposite eye cannot be substituted.
+The single guide is shared by all fractions. Scale converts raw motion
+to output pixels and the jitter shifts the sampling grid only. The shader
+clamps to the active render extent even when the allocation has padding.
+Depth, inset, HUD mask and synthetic camera passes stay disabled.
+
+Increment `seq` by one per real input **on that handle**. For alternating
+eyes, pass L1, R1, L2, R2 with sequences 1, 1, 2, 2. A gap or reset primes
+the affected history. Set `reset` on both handles after a scene cut.
+Switching a handle between entry points starts a fresh history.
+
+The provider orders capture, packing, optical flow and composition with
+GPU fences. Retain the input until the queue finishes its work, including
+after a failed call. Finish all reads of borrowed outputs and retire the
+display fence before the next submission to that handle or its destruction.
+A submission for the other eye leaves these outputs intact. Composite the
+HUD and apply the final headset pose after interpolation.
 
 The OFXR projection checks that both optical-flow samples lie inside the
 image. At the outermost texels, even identity reprojection can round a
@@ -60,11 +95,12 @@ vectors in place of driver-generated flow.
 
 | Stage | Meaning |
 | --- | --- |
-| 1 | Generated stereo pairs available in chronological order |
+| 1 | Generated images available in chronological order |
 | 2 | Initialization in progress |
 | 3 | Priming history |
 | 4 | Previous work outstanding, next input restarts history |
 | 5 | Repeated sequence |
+| 6 | Hybrid returned optical-only images in chronological order |
 | 10–12 | Invalid arguments, input layout or setup failure |
 | 20–24 | Driver, pipeline or per-eye initialization failure |
 | 30–33 | Device, capture, optical flow or composition failure |
@@ -72,8 +108,10 @@ vectors in place of driver-generated flow.
 For a hardware check, use a moving scene at both resolutions, vary the
 multiplier, and switch reconstruction while generation is running. Check the
 first real frame after the switch, stereo alignment, HUD placement and
-fallback on an unsupported adapter. The shaders are built into this DLL.
-No game shader or pipeline cache invalidation is required.
+fallback on an unsupported adapter. For alternating eyes, verify that each
+eye's outputs survive the other eye's submission and that a skipped sequence
+only restarts the affected handle. The shaders are built into this DLL.
+The embedded shaders do not replace game shaders. A new host executable can cause a pipeline cache warm-up.
 
 ## Sources and licenses
 

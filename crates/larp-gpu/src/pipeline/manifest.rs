@@ -735,8 +735,7 @@ impl Parts {
         part(&self.dir);
         part(&self.exe);
         part(&self.translation);
-        let postfx = self.postfx;
-        part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
+        part(&crate::shader_cache::postfx_flags(self.postfx));
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
         part(self.samplers);
@@ -920,12 +919,13 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 16] = [
+        let flips: [(&str, Flip); 17] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("depth of field left out", |p| p.postfx.dof = true),
             ("vignette left out", |p| p.postfx.vignette = true),
+            ("screen overlay left out", |p| p.postfx.overlay = true),
             ("dark edges left out", |p| p.postfx.gradient = true),
             ("heat haze left out", |p| p.postfx.heat_haze = true),
             ("diagnostics", |p| p.diagnostics = true),

@@ -2,6 +2,7 @@
 //! generation the rate shown), then unless hidden the frame time and the 1 % low.
 
 use super::super::panels::{self, Part};
+use super::super::perf::alternate_label;
 use super::canvas::{Align, Canvas};
 use super::paint::{O_CYAN, O_LABEL, O_WHITE, Snapshot};
 
@@ -14,6 +15,14 @@ pub(super) fn scale(height: u32) -> f32 {
     (height as f32 / REF_H).max(0.5)
 }
 
+fn output_label(output: u32, alternate: Option<&str>) -> Option<String> {
+    match (output, alternate) {
+        (1 | 2, Some(label)) => Some(format!("{label} {output}x")),
+        (n, None) if n > 1 => Some("FG".into()),
+        _ => None,
+    }
+}
+
 /// The small panel: one line in the medium panel's style, the frame rate (and with frame
 /// generation the rate shown), then unless hidden the frame time and the 1 % low.
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
@@ -22,8 +31,9 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         (format!("{:.0}", s.fps), 600, O_WHITE),
         ("FPS".into(), 400, O_LABEL),
     ];
-    if s.generation.0 > 1 {
-        parts.push(("FG".into(), 400, O_LABEL));
+    let alternate = (crate::vr::active() && crate::vr::alternate_selected() && !crate::vr::screen_view()).then(alternate_label);
+    if let Some(label) = output_label(s.generation.0, alternate) {
+        parts.push((label, 400, O_LABEL));
         parts.push((format!("{:.0}", s.screen_fps), 600, O_CYAN));
     }
     if crate::vr::active() {
@@ -53,6 +63,7 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             } else if p.1 == 600
                 && parts[i - 1].1 == 400
                 && parts[i - 1].0 != "FG"
+                && !alternate.is_some_and(|label| parts[i - 1].0.starts_with(label))
                 && parts[i - 1].0 != "FOV"
                 && parts[i - 1].0 != "ET-FOV"
                 && parts[i - 1].0 != "1%"
@@ -98,4 +109,15 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         out.px[to..to + (w * 4) as usize].copy_from_slice(&c.px[from..from + (w * 4) as usize]);
     }
     out
+}
+
+#[test]
+fn alternate_labels_match_the_stereo_output_multiplier() {
+    for label in ["OFA AER", "Hybrid AER", "OFA fallback"] {
+        assert_eq!(output_label(0, Some(label)), None);
+        assert_eq!(output_label(1, Some(label)), Some(format!("{label} 1x")));
+        assert_eq!(output_label(2, Some(label)), Some(format!("{label} 2x")));
+    }
+    assert_eq!(output_label(1, None), None);
+    assert_eq!(output_label(2, None).as_deref(), Some("FG"));
 }

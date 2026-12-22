@@ -215,7 +215,7 @@ fn query_mapped_region(addr: usize, len: usize, write: bool) -> Option<MappedReg
         })
 }
 
-fn mapped(addr: usize, len: usize, write: bool) -> bool {
+pub(super) fn mapped(addr: usize, len: usize, write: bool) -> bool {
     query_mapped_region(addr, len, write).is_some()
 }
 

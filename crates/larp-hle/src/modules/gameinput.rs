@@ -406,13 +406,20 @@ const ALERT_KEY: u8 = 0x7A;
 /// The layer's keys, then the settings menu, then the advisor's key: F10's
 /// key rebinding hears F11 first (the advisor shows nothing over the menu
 /// anyway), and the advisor only gets it with the menu closed.
+#[derive(Default)]
+struct MenuSample {
+    controller: larp_gpu::vr::VrControllerState,
+    physical_pressed: bool,
+}
+
 fn hotkeys_and_menu(
     pad: PadState,
     keys: Vec<KeyState>,
     back: crate::settings::BackPads,
     chord: bool,
+    sample: MenuSample,
 ) -> (Option<PadState>, Vec<KeyState>) {
-    let (pad, keys) = menu_input(pad, perf_key(keys), back, chord);
+    let (pad, keys) = menu_input(pad, perf_key(keys), back, chord, sample);
     (pad, alert_key(keys))
 }
 
@@ -476,8 +483,8 @@ fn alert_key_waits_for_the_settings_menu() {
     let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
     let press = |keys: &[u8]| {
         let keys = keys.iter().map(|&vk| key(vk)).collect();
-        let (_, left) = hotkeys_and_menu(PadState::default(), keys, Default::default(), false);
-        hotkeys_and_menu(PadState::default(), Vec::new(), Default::default(), false);
+        let (_, left) = hotkeys_and_menu(PadState::default(), keys, Default::default(), false, MenuSample::default());
+        hotkeys_and_menu(PadState::default(), Vec::new(), Default::default(), false, MenuSample::default());
         left.into_iter().map(|k| k.virtual_key).collect::<Vec<_>>()
     };
     // F10 open: F11 is the menu's (its key rebinding hears it), never
@@ -532,7 +539,13 @@ fn menu_chord(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> bool {
 }
 
 /// Menu inputs held on the host's pads (joined) and keyboard.
+#[cfg(test)]
 fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
+    sampled_menu_held(pad, keys, back, chord, Default::default())
+}
+
+fn sampled_menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool,
+    vr: larp_gpu::vr::VrControllerState) -> u32 {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
@@ -567,7 +580,6 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
         const CHORD_VR_MENU: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
         const CHORD_VR_MENU_ALT: u32 = VIEW | MENU; // DualSense Create+Options / Xbox View+Menu (never touches L1/LB!)
         const CHORD_VR_FIRST_PERSON: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | X;
-        let vr = larp_gpu::vr::controller_state();
         let vr_mod = vr.active && larp_gpu::vr::dpad_mod_active(vr.right_thumbrest, vr.a_touch, vr.b_touch);
         let vr_both = vr.active && vr.left_grip && vr.right_grip;
         if (vr_mod && vr.x)
@@ -715,6 +727,26 @@ fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, cl
     }
 }
 
+fn menu_x_consumed(x: bool, modifier: bool, previous: bool) -> bool {
+    x && (modifier || previous)
+}
+
+#[test]
+fn vr_close_masks_only_back_and_releases_gameplay() {
+    use crate::settings::{VR_BACK, PAD_BACK};
+    assert!(menu_x_consumed(true, true, false));
+    assert!(menu_x_consumed(true, false, true));
+    assert!(!menu_x_consumed(false, false, true));
+    assert!(!menu_x_consumed(true, false, false));
+    let mut pad = PadState { buttons: B | A, left_x: 0.9, ..Default::default() };
+    filter_menu_input(&mut pad, &mut Vec::new(), VR_BACK, VR_BACK);
+    assert_eq!(pad.buttons, A);
+    assert_eq!(pad.left_x, 0.9);
+    pad.buttons |= B;
+    filter_menu_input(&mut pad, &mut Vec::new(), VR_BACK | PAD_BACK, VR_BACK);
+    assert_eq!(pad.buttons, B | A);
+}
+
 /// None blocks gameplay input for the entire poll. During startup the
 /// advisor can still receive hotkeys that the settings menu left over.
 fn menu_input(
@@ -722,9 +754,13 @@ fn menu_input(
     mut keys: Vec<KeyState>,
     back: crate::settings::BackPads,
     chord: bool,
+    sample: MenuSample,
 ) -> (Option<PadState>, Vec<KeyState>) {
-    let held = menu_held(&pad, &keys, back.held, chord);
-    let anything = !keys.is_empty() || pad.pressed();
+    let held = sampled_menu_held(&pad, &keys, back.held, chord, sample.controller);
+    // A resting grip, trigger or held stick must not extend F10's full
+    // input capture for two seconds. Still mask the actual closing button.
+    let anything = !keys.is_empty() || sample.physical_pressed ||
+        (!sample.controller.active && pad.pressed());
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let (taken, closing) = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);
     filter_menu_input(&mut pad, &mut keys, back.held, closing);
@@ -2027,7 +2063,12 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let mut host_pad = joined_input(mode, &pads, hid_ps_pad);
-        if let Some(vp) = host::vr_controller_pad() {
+        let sample = MenuSample {
+            controller: larp_gpu::vr::controller_state(),
+            physical_pressed: host_pad.pressed(),
+        };
+        let vr_pad = host::vr_controller_pad(sample.controller);
+        if let Some(vp) = vr_pad {
             if vp.pressed() {
                 note_input(LastInput::Pad);
                 menumouse::on_pad_activity();
@@ -2049,13 +2090,16 @@ impl Hub {
                 host_pad.left_y = ry.clamp(-1.0, 1.0);
             }
         }
-        let back = if host_pad.buttons & B != 0 {
+        let mut back = if host_pad.buttons & B != 0 {
             menu_back(&pads, host_ids, hid, physical_zero, script_b)
         } else {
             Default::default()
         };
+        if vr_pad.is_some_and(|p| p.buttons & B != 0) {
+            back.held |= crate::settings::VR_BACK;
+        }
         let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
-        let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
+        let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord, sample);
         // A full push at 25% no longer clears pressed()'s threshold. Use
         // the original reading for prompt arbitration even with keys held.
         let pad_pressed = pad.is_some_and(|p| p.pressed());
@@ -2942,12 +2986,10 @@ mod host {
     }
 
     /// Converts OpenXR VR controller sticks, triggers, grips, and buttons into a `PadState`.
-    pub(super) fn vr_controller_pad() -> Option<PadState> {
-        if !larp_gpu::vr::active() {
-            return None;
-        }
-        let vr = larp_gpu::vr::controller_state();
+    pub(super) fn vr_controller_pad(vr: larp_gpu::vr::VrControllerState) -> Option<PadState> {
+        static MENU_X: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !vr.active {
+            MENU_X.store(false, std::sync::atomic::Ordering::Relaxed);
             return None;
         }
         let mut buttons = 0u32;
@@ -2961,7 +3003,11 @@ mod host {
         }
         let fist_mode = larp_gpu::vr::unarmed_fist_mode();
         let swing_punch = fist_mode && larp_gpu::vr::swing_melee_active();
-        if (vr.x && !thumbrest_mod && !both_grips) || swing_punch {
+        // Releasing the modifier before X must not send an extra X action.
+        let consumed = super::menu_x_consumed(vr.x, thumbrest_mod || both_grips,
+            MENU_X.load(std::sync::atomic::Ordering::Relaxed));
+        MENU_X.store(consumed, std::sync::atomic::Ordering::Relaxed);
+        if (vr.x && !consumed) || swing_punch {
             buttons |= X;
         }
         if vr.y && !thumbrest_mod && !both_grips {

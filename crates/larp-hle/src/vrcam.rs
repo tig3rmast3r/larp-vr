@@ -193,6 +193,11 @@ fn vehicle_basis(f: &[[f32; 4]; 4], hd_yaw: f32, hd_pitch: f32, tilt_scale: f32)
     ])
 }
 
+fn pitched_yaw() -> bool {
+    static PITCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PITCHED.get_or_init(|| std::env::var("LARP_PITCHED_YAW").as_deref() == Ok("1"))
+}
+
 /// On foot, the stick pitches the base camera. Turn around that camera's
 /// up axis, then nod around the turned right axis. Rotating around world Z
 /// instead makes the centre of the scene trace an arc when looking sideways.
@@ -332,7 +337,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         };
         // A held trigger can re-enter decoupled aim in the same display tick.
         // Rebase at the same camera generation as the Synced left/right pair.
-        if AIM_RECENTER_GEN.swap(hd.recenter_gen, Ordering::Relaxed) != hd.recenter_gen {
+        if larp_gpu::vr::level_recenter() && AIM_RECENTER_GEN.swap(hd.recenter_gen, Ordering::Relaxed) != hd.recenter_gen {
             *AIM_ANCHOR_BASIS.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *AIM_PREV_GTA_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *LAST_DECOUPLED_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -465,11 +470,13 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                 // with the title's real aim camera so the aiming reticle and bullet trajectory match 100%!
                 let basis = if in_vehicle {
                     tp_in_place_basis(f)
-                } else if !larp_gpu::vr::third_person_aiming() {
+                } else if larp_gpu::vr::third_person_aiming() {
+                    None
+                } else if pitched_yaw() {
                     base_forward = Some(f[1]);
                     third_person_look(f, hd.yaw, hd.pitch)
                 } else {
-                    None
+                    tp_in_place_basis(f)
                 };
                 if let Some(basis) = basis {
                     f[..3].copy_from_slice(&basis);

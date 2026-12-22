@@ -140,3 +140,87 @@ bool larp_still_edge(float2 ndc, float2 depth_pixel, float2 at_scene, uint word,
     } while (false);
     return still;
 }
+
+// Only change the reference for a rotation about the viewer. During a
+// chase-camera orbit, translation can cancel the turn on the subject.
+// Compare the center ray's angular shift with the translation term at the
+// existing near-object distance. Include forward travel in that bound.
+bool larp_turn_in_place() {
+    const float2 turn = BackwardHistory[3].xy;
+    const float3 travel = BackwardHistory[2].xyw*LockedDepth;
+    const float2 pixels = .5*turn*float2(DepthSize);
+    return dot(pixels,pixels) > 1.0 && dot(turn,turn) > 4.0*dot(travel,travel);
+}
+
+// A depth match can still cross a moving contour. A rolling tire and
+// the bumper above it, for instance, can be at nearly identical depths.
+// Only arbitrate a displaced sample against a real, visible stereo hit.
+// Occlusions without such a hit and the near/cabin path remain untouched.
+bool larp_crossed_contour(float2 source_at, float z, float history_z,
+                          float2 ndc, float2 donor,
+                          float3 stereo, float3 history, bool fringe, bool tracked) {
+    bool crossed = false;
+    [unroll] do {
+        const uint required = 256u | 512u;
+        if ((Flags & required) != required || !original_is_adjacent()) break;
+        if (min(z,history_z) <= SkyDepth || max(z,history_z) >= LockedDepth) break;
+#ifdef XRFG_LARP_CABIN
+        if (cabin_depth(z) || cabin_depth(history_z)) break;
+#endif
+        const float3 third = 1.0 / 3.0;
+        const float gap = dot(abs(stereo-history),third);
+        [branch] if (gap <= 4 * ArbiterGap) break;
+        // Compare both samples in the previous orientation of this eye.
+        // The ray at infinity removes view rotation without applying world
+        // translation to a followed object such as the player's vehicle.
+        float2 uv = ndc*float2(.5,-.5)+.5;
+        [branch] if (larp_turn_in_place()) {
+            const float4 ray = mul(float4(ndc,0,1),BackwardHistory);
+            if (!all(isfinite(ray)) || ray.w <= 1e-8) break;
+            uv = ray.xy/ray.w*float2(.5,-.5)+.5;
+            if (any(uv<0) || any(uv>=1)) break;
+        }
+        const float2 target = uv*float2(DepthSize);
+        const float2 shift = donor-target;
+        if (dot(shift,shift) <= 1.0) break;
+        const float3 local = sample_nearest(HistoryColor,uv).rgb;
+        const float agreement = dot(abs(local-stereo),third);
+        const float mismatch = min(gap,dot(abs(local-history),third));
+        const bool agrees = agreement + ArbiterGap < mismatch;
+        // A tracked contour may lie just beyond the stereo silhouette
+        // after depth quantization. Check for a depth step in this eye.
+        if (agrees && fringe) { crossed = true; break; }
+        [branch] if (agrees && tracked) {
+            const int2 last = int2(DepthSize)-1;
+            const int2 here = clamp(int2(floor(target-HistoryDejitter)),0,last);
+            const int2 there = clamp(int2(floor(donor-HistoryDejitter)),0,last);
+            const float za = HistoryDepth.Load(int3(here,0));
+            const float zb = HistoryDepth.Load(int3(there,0));
+            if (min(za,zb)>SkyDepth && abs(za-zb)>DepthTolerance*max(za,zb)+FarDepth) {
+                crossed = true; break;
+            }
+        }
+        // At similar depths require a velocity jump of at least one
+        // texel and a quarter of the displacement. Compare both endpoints
+        // in the same adjacent field to cancel their common stereo shift.
+        const int2 a = int2(floor(source_at-SourceDejitter));
+        const int2 b = int2(floor(source_at+shift-SourceDejitter));
+        if (any(a<0) || any(b<0) || any(a>=int2(DepthSize)) || any(b>=int2(DepthSize))) break;
+        const int2 crop = int2(CurrentHistoryData[15].xy);
+        const float2 m = AdjacentMotion.Load(int3(a+crop,0));
+        const float2 n = AdjacentMotion.Load(int3(b+crop,0));
+        if (!all(isfinite(m)) || !all(isfinite(n)) || any(max(abs(m),abs(n))>=65504)) break;
+        const float2 delta = (m-n)*CurrentHistoryData[14].xy;
+        if (dot(delta,delta) <= max(1.0,0.0625*dot(shift,shift))) break;
+        // A rotating surface may also translate slightly. Check whether
+        // this eye saw the stereo color nearby, before the motion lookup
+        // crossed onto the adjacent surface.
+        crossed = agrees;
+        [branch] if (!agrees && dot(shift,shift)>9.0) {
+            const float2 nearby = (target+1.5*normalize(shift))/float2(DepthSize);
+            const float3 support = sample_nearest(HistoryColor,nearby).rgb;
+            crossed = dot(abs(support-stereo),third) + ArbiterGap < gap * .5;
+        }
+    } while (false);
+    return crossed;
+}

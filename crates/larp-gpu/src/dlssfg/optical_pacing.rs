@@ -80,7 +80,7 @@ mod tests {
     fn optical_presents_never_outrun_the_display_divisor() {
         for hz in [72, 80, 90, 120] {
             let refresh = Duration::from_nanos(1_000_000_000 / hz);
-            for divisor in [2, 3, 4] {
+            for divisor in [1, 2, 3, 4] {
                 let period = refresh * divisor;
                 let start = Instant::now();
                 let mut last = Beat::finish(start, start, period);
@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn one_ms_sleep_overrun_every_ten_frames_does_not_accumulate() {
-        for divisor in [2, 3, 4] {
+        for divisor in [1, 2, 3, 4] {
             let period = Duration::from_nanos(11_111_111) * divisor;
             let start = Instant::now();
             let mut last = Beat::finish(start, start, period);

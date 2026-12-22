@@ -2,11 +2,35 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{GAME_EXE, LauncherConfig, data_dir, normalize_game_dir};
+use crate::config::{ALTERNATE_AER_INDEX, GAME_EXE, LauncherConfig, data_dir, normalize_game_dir};
+
+fn find_dxc(runtime: &std::path::Path) -> std::path::PathBuf {
+    let bundled = runtime.join("dxc.exe");
+    if bundled.is_file() {
+        return bundled;
+    }
+    let kits = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let pinned = kits.join(r"10.0.22621.0\x64\dxc.exe");
+    if pinned.is_file() {
+        return pinned;
+    }
+    if let Ok(entries) = std::fs::read_dir(kits) {
+        let mut versions: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path().join(r"x64\dxc.exe"))
+            .filter(|p| p.is_file())
+            .collect();
+        versions.sort();
+        if let Some(latest) = versions.pop() {
+            return latest;
+        }
+    }
+    bundled
+}
 
 fn deferred_lists_for_launch(vr_mode: bool, stereo_mode: i32, rt_per_eye: bool, preference: i32) -> &'static str {
     // Per-eye RT needs the camera from the title's recording thread.
-    if vr_mode && rt_per_eye && matches!(stereo_mode, 2 | 3 | 5) {
+    if vr_mode && rt_per_eye && matches!(stereo_mode, 2 | 3 | 5 | ALTERNATE_AER_INDEX) {
         return "0";
     }
     match preference {
@@ -17,7 +41,22 @@ fn deferred_lists_for_launch(vr_mode: bool, stereo_mode: i32, rt_per_eye: bool, 
 }
 
 pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
-    let larp_exe = cfg.install_dir.join("larp.exe");
+    let nonlinear = vr_mode && cfg.stereo_mode == 8;
+    let runtime = if nonlinear { cfg.install_dir.join("nonlinear") } else { cfg.install_dir.clone() };
+    let larp_exe = runtime.join("larp.exe");
+    let dxc = find_dxc(&runtime);
+    if nonlinear {
+        if cfg.upscaler != 1 || !(20..=85).contains(&cfg.foveated_dlss_pct) || cfg.vrs_mode != 0 || cfg.foveal_scale_index != 0 {
+            bail!("Nonlinear AFW requires NVIDIA DLSS, Cheeky foveated DLSS enabled (20-85%), VRS off and the default foveal render scale.");
+        }
+        // Install-PureDark-AFW.cmd verifies the plugin before staging both copies.
+        let nl_pd = runtime.join("PDAFWPlugin.dll");
+        for path in [larp_exe.clone(), dxc.clone(), nl_pd,
+            runtime.join("lights/48e74d16cbfa45e3.dxil"), runtime.join("lights/48e74d16cbfa45e3.key"),
+            runtime.join("shader-replace/191ecaed66eea3b1.compute.dxil")] {
+            if !path.is_file() { bail!("Nonlinear component missing at {}. Select regular AFW or restore the test components.",path.display()); }
+        }
+    }
     if !larp_exe.is_file() {
         bail!(
             "larp.exe not found in {}. Click Install / Update first.",
@@ -37,13 +76,36 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
         .context("Failed to save settings before launch")?;
 
     let mut cmd = Command::new(&larp_exe);
-    cmd.current_dir(&cfg.install_dir)
+    cmd.current_dir(&runtime)
         .arg("run")
         .arg(&game_exe)
         .arg("--execute");
 
     // Bundled shaders & upscaler runtimes
-    let shader_dir = cfg.install_dir.join("shader-replace");
+    if nonlinear {
+        for key in ["LAB","NATIVE_XR","FAST","MIXED","MATCH_CENTER","STOCK_DENSITY","LOGICAL"] {
+            cmd.env(format!("LARP_MR_{key}"),"1");
+        }
+        let outer = match cfg.nonlinear_outer {
+            1 => "2",
+            2 => "1",
+            _ => "3",
+        };
+        let columns = if cfg.nonlinear_grid == 1 { "0" } else { "1" };
+        cmd.env("LARP_MR_COLUMNS", columns)
+            .env("LARP_MR_OUTER", outer).env("LARP_MR_STEREO_SCALE","1.00")
+            .env("LARP_MR_FAR_MOTION","0").env("LARP_MR_DXC",&dxc)
+            .env("LARP_MR_LIGHTS", runtime.join("lights"))
+            .env("LARP_MR_GS_CACHE",runtime.join("gs-cache"))
+            .env_remove("LARP_MR_CENTER")
+            .env_remove("LARP_VR_FAKE_HEAD").env_remove("LARP_TEST_POSE_FILE");
+        if cfg.nonlinear_gaze {
+            cmd.env("LARP_MR_GAZE", "1");
+        } else {
+            cmd.env_remove("LARP_MR_GAZE");
+        }
+    }
+    let shader_dir = runtime.join("shader-replace");
     if shader_dir.is_dir() {
         cmd.env("LARP_SHADER_REPLACE", &shader_dir);
     }
@@ -56,13 +118,17 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
         cmd.env("LARP_FSR_PATH", &fsr_dir);
     }
 
-    cmd.env("LARP_DATA_DIR", data_dir());
+    let data_dir = data_dir();
+    cmd.env("LARP_DATA_DIR", &data_dir);
     cmd.env("LARP_TITLE_WATCHDOG", "0");
     if std::env::var_os("RUST_LOG").is_none_or(|v| v.is_empty()) {
         cmd.env("RUST_LOG", "warn,larp_gpu::vr=info");
     }
 
     if vr_mode {
+        if !nonlinear && cfg.level_recenter { cmd.env("LARP_LEVEL_RECENTER", "1"); }
+        if !nonlinear && cfg.pitched_yaw { cmd.env("LARP_PITCHED_YAW", "1"); }
+        if !nonlinear && cfg.osr_cabin { cmd.env("LARP_OSR_CABIN", "1"); }
         cmd.env("LARP_VR", "1");
         cmd.env("LARP_VR_HEAD", "1");
         cmd.env("LARP_VR_MAX_EYE", "auto");
@@ -191,20 +257,20 @@ fn system_ram_gb() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::deferred_lists_for_launch;
+    use super::{ALTERNATE_AER_INDEX, deferred_lists_for_launch};
 
     #[test]
     fn only_per_eye_rt_in_aer_and_synced_vr_overrides_deferred_lists() {
         for (preference, saved) in [(0, "1"), (1, "0"), (2, "auto")] {
-            for mode in [2, 3, 5] {
+            for mode in [2, 3, 5, ALTERNATE_AER_INDEX] {
                 assert_eq!(deferred_lists_for_launch(true, mode, true, preference), "0");
                 assert_eq!(deferred_lists_for_launch(true, mode, false, preference), saved);
             }
             for fix in [false, true] {
-                for mode in [0, 1, 4, 6, 7] {
+                for mode in [0, 1, 4, 6, 7, 8] {
                     assert_eq!(deferred_lists_for_launch(true, mode, fix, preference), saved);
                 }
-                for mode in 0..=7 {
+                for mode in 0..=ALTERNATE_AER_INDEX {
                     assert_eq!(deferred_lists_for_launch(false, mode, fix, preference), saved);
                 }
             }

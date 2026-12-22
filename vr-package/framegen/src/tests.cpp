@@ -32,6 +32,60 @@ static void settings() {
     REQUIRE(valid == 6);
 }
 
+static void layouts() {
+    // Opaque markers only. No driver or COM calls in this CPU test.
+    LarpOfaFrame f{sizeof(f), 1, 2, 50};
+    auto* a = reinterpret_cast<ID3D12Resource*>(&f);
+    auto* b = reinterpret_cast<ID3D12Resource*>(&f.seq);
+    unsigned valid = 0;
+    for (unsigned n = 0; n <= 6; ++n) {
+        for (unsigned quality = 0; quality <= 101; ++quality) {
+            f.multiplier = n;
+            f.quality = quality;
+            const bool expected = (n == 2 || n == 4) && (quality == 25 || quality == 50);
+            Plan single{}, stereo{};
+            REQUIRE(plan(f, single, Layout::Single) == expected);
+            if (!expected) continue;
+            ++valid;
+            REQUIRE(plan(f, stereo));
+            REQUIRE(single.eyes == 1 && stereo.eyes == 2);
+            REQUIRE(single != stereo);
+            REQUIRE(single.count == n - 1 && single.divisor == 100 / quality);
+            for (unsigned k = 0; k < single.count; ++k) {
+                REQUIRE(single.target_index(0, k) == k);
+                REQUIRE(stereo.target_index(0, k) == 2 * k);
+                REQUIRE(stereo.target_index(1, k) == 2 * k + 1);
+                REQUIRE(single.flags(k) == stereo.flags(k));
+            }
+            f.color[0] = nullptr;
+            f.color[1] = b;
+            REQUIRE(!single.valid_inputs(f) && !stereo.valid_inputs(f));
+            f.color[0] = a;
+            REQUIRE(!single.valid_inputs(f) && stereo.valid_inputs(f));
+            f.color[1] = nullptr;
+            REQUIRE(single.valid_inputs(f) && !stereo.valid_inputs(f));
+        }
+    }
+    REQUIRE(valid == 4);
+}
+
+static void independent_eyes() {
+    LarpOfaFrame f{sizeof(f), 1, 4, 25};
+    History left, right;
+    f.seq = 20;
+    left.commit(f.seq);
+    REQUIRE(right.next(f) == Step::Prime);
+    right.commit(f.seq);
+    ++f.seq;
+    REQUIRE(left.next(f) == Step::Interpolate && right.next(f) == Step::Interpolate);
+    left.commit(f.seq);
+    REQUIRE(left.next(f) == Step::Repeat && right.next(f) == Step::Interpolate);
+    ++f.seq;
+    REQUIRE(left.next(f) == Step::Interpolate && right.next(f) == Step::Prime);
+    right.interrupt();
+    REQUIRE(left.next(f) == Step::Interpolate && right.next(f) == Step::Prime);
+}
+
 static void continuity() {
     LarpOfaFrame f{sizeof(f), 1, 2, 50};
     History history;
@@ -89,12 +143,57 @@ static void validation() {
     REQUIRE(!handle && !result.count && result.stage == 10 && result.hr == E_INVALIDARG);
     REQUIRE(ofxr_ofa_submit_v1(&handle, nullptr, &result) < 0);
     REQUIRE(ofxr_ofa_submit_v1(&handle, &f, nullptr) < 0);
+    for (auto& pair : result.pairs) {
+        pair[0] = pair[1] = reinterpret_cast<ID3D12Resource*>(&f);
+    }
+    REQUIRE(ofxr_ofa_submit_eye_v1(&handle, &f, &result) < 0);
+    REQUIRE(!handle && !result.count && result.stage == 10 && result.hr == E_INVALIDARG);
+    for (auto& pair : result.pairs) REQUIRE(!pair[0] && !pair[1]);
+    REQUIRE(ofxr_ofa_submit_eye_v1(&handle, nullptr, &result) < 0);
+    REQUIRE(ofxr_ofa_submit_eye_v1(&handle, &f, nullptr) < 0);
+    --result.size;
+    REQUIRE(ofxr_ofa_submit_eye_v1(&handle, &f, &result) < 0);
     ofxr_ofa_destroy_v1(nullptr);
 }
 
+static void hybrid_guides() {
+    LarpOfaGuide g{sizeof(g), 960, 540, 0, reinterpret_cast<ID3D12Resource*>(&g), {960.f,-540.f}, {.25f,-.5f}};
+    REQUIRE(valid_guide(g));
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = 1024;
+    d.Height = 560;
+    d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
+    d.Format = DXGI_FORMAT_R16G16_FLOAT;
+    REQUIRE(supports_guide(d, g));
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    REQUIRE(!supports_guide(d, g));
+    d.Format = DXGI_FORMAT_R16G16_TYPELESS;
+    d.Width = 959;
+    REQUIRE(!supports_guide(d, g));
+    auto bad = g;
+    bad.size -= 1;
+    REQUIRE(!valid_guide(bad));
+    bad = g; bad.scale[0] = 0.f;
+    REQUIRE(!valid_guide(bad));
+    bad = g; bad.scale[1] = NAN;
+    REQUIRE(!valid_guide(bad));
+    bad = g; bad.jitter[0] = INFINITY;
+    REQUIRE(!valid_guide(bad));
+    bad = g; bad.motion = nullptr;
+    REQUIRE(!valid_guide(bad));
+    void* handle{};
+    LarpOfaResult result{sizeof(result)};
+    REQUIRE(ofxr_ofa_submit_hybrid_eye_v1(&handle, nullptr, nullptr, &result) < 0);
+    REQUIRE(!handle && !result.count && result.stage == 10);
+}
+
 int main() {
+    hybrid_guides();
     settings();
+    layouts();
+    independent_eyes();
     continuity();
     validation();
-    std::puts("OFA CPU tests passed: six modes, scales, fractions, continuity, ABI validation");
+    std::puts("OFA CPU tests passed: stereo, mono, Hybrid guide validation, independent histories, fractions and ABI");
 }

@@ -128,14 +128,15 @@ void CalibrateOsrDepth(uint index : SV_GroupIndex)
 {
     if (ResetCalibration != 0) {
         if (index == 0) { RemapState[int2(0,0)] = 0; RemapState[int2(0,1)] = 0; }
-        DeviceMemoryBarrierWithGroupSync();
     }
-    if (StereoDepthValid == 0) return;
+    // Keep synchronization outside branches so the WARP compute JIT can
+    // split the thread group at a single unconditional barrier.
+    DeviceMemoryBarrierWithGroupSync();
     float4 saved = RemapState[int2(0,0)];
     bool calibrated = saved.w >= float(CalibrationSupport);
     if (index < 200) BiasHistogram[index] = 0;
     GroupMemoryBarrierWithGroupSync();
-    [loop] for (uint sample_index = index; sample_index < CalibrationSamples; sample_index += 256) {
+    [loop] for (uint sample_index = StereoDepthValid == 0 ? CalibrationSamples : index; sample_index < CalibrationSamples; sample_index += 256) {
         int2 pixel = SamplePixel(sample_index);
         float4 seed = 0;
         if (calibrated) {
@@ -156,7 +157,7 @@ void CalibrateOsrDepth(uint index : SV_GroupIndex)
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (index != 0) return;
+    if (StereoDepthValid == 0 || index != 0) return;
     if (calibrated) {
         float low = saved.y, high = saved.z;
         [loop] for (uint domain_index = 0; domain_index < CalibrationSamples; ++domain_index) {

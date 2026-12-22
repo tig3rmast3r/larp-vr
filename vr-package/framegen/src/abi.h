@@ -5,6 +5,8 @@
 #if defined(OFXR_OFA_BUILD)
 #pragma comment(linker, "/EXPORT:ofxr_ofa_destroy_v1,@1")
 #pragma comment(linker, "/EXPORT:ofxr_ofa_submit_v1,@2")
+#pragma comment(linker, "/EXPORT:ofxr_ofa_submit_eye_v1,@3")
+#pragma comment(linker, "/EXPORT:ofxr_ofa_submit_hybrid_eye_v1,@4")
 #define OFXR_OFA_API
 #else
 #define OFXR_OFA_API __declspec(dllimport)
@@ -14,8 +16,8 @@
 extern "C" {
 #endif
 
-// Both input textures are HUD-free RGBA8 stereo endpoints, in left/right
-// order and in NON_PIXEL_SHADER_RESOURCE state on the supplied direct queue.
+// Inputs are HUD-free RGBA8 endpoints in NON_PIXEL_SHADER_RESOURCE state
+// on the supplied direct queue. Stereo submissions use left/right order.
 typedef struct LarpOfaFrame {
     uint32_t size;
     uint32_t backend;       // 1 = OFA
@@ -43,9 +45,28 @@ typedef struct LarpOfaResult {
 // Keep inputs alive until the queue passes all work appended by submit,
 // even on failure. Retire the display fence before resubmitting or destroying.
 OFXR_OFA_API int32_t __cdecl ofxr_ofa_submit_v1(void** handle, const LarpOfaFrame*, LarpOfaResult*);
+// Use one handle per physical eye. Submit only color[0], with color[1] null.
+// Increment seq by 1 per real endpoint of THIS eye. Only 2x and 4x are valid.
+// Generated images occupy pairs[k][0]. All pairs[k][1] remain null.
+OFXR_OFA_API int32_t __cdecl ofxr_ofa_submit_eye_v1(void** handle, const LarpOfaFrame*, LarpOfaResult*);
+// Corrected, unjittered motion of the *same* eye from current to previous.
+// Sampling phase is separate from motion. The original source is already
+// in NON_PIXEL_SHADER_RESOURCE and must survive the display queue fence.
+typedef struct LarpOfaGuide {
+    uint32_t size, width, height, reserved; // active render extent, not allocation
+    ID3D12Resource* motion;                 // R16G16_FLOAT, one mip and one layer
+    float scale[2];                        // raw to render pixels, signed
+    float jitter[2];                       // subtract from render texel coordinates
+} LarpOfaGuide;
+
+// Same ownership and timeline as submit_eye_v1. Pass null when no reliable
+// guide is available. Stage 1 = guided, stage 6 = optical fallback on success.
+OFXR_OFA_API int32_t __cdecl ofxr_ofa_submit_hybrid_eye_v1(
+    void** handle, const LarpOfaFrame*, const LarpOfaGuide*, LarpOfaResult*);
 OFXR_OFA_API void __cdecl ofxr_ofa_destroy_v1(void* handle);
 
 #ifdef __cplusplus
 }
+static_assert(sizeof(LarpOfaGuide) == 40);
 static_assert(sizeof(LarpOfaFrame) == 64 && sizeof(LarpOfaResult) == 64);
 #endif

@@ -134,8 +134,8 @@ fn session(t: u32) -> u32 {
     t / 3
 }
 
-/// The synced game tick spans two eye presents. AFW produces a complete
-/// pair per present, and the desktop and non-stereo screens need no scaling.
+/// The synced game tick spans two eye presents. Alternate and AFW each
+/// advance the game on every present.
 pub(super) fn presents_per_frame() -> f32 {
     if crate::vr::active() && crate::vr::stereo_synced() && crate::vr::head_tracking_live() {
         2.0
@@ -144,11 +144,42 @@ pub(super) fn presents_per_frame() -> f32 {
     }
 }
 
+const ALTERNATE_OFA: &str = "OFA AER";
+const ALTERNATE_HYBRID: &str = "Hybrid AER";
+const ALTERNATE_FALLBACK: &str = "OFA fallback";
+
+fn alternate_provider(hybrid: bool, fallback: bool) -> &'static str {
+    match (hybrid, fallback) {
+        (false, _) => ALTERNATE_OFA,
+        (true, false) => ALTERNATE_HYBRID,
+        (true, true) => ALTERNATE_FALLBACK,
+    }
+}
+
+pub(super) fn alternate_label() -> &'static str {
+    use crate::vr::framegen;
+    alternate_provider(framegen::alternate_hybrid(), framegen::alternate_fallback())
+}
+
+#[test]
+fn alternate_provider_distinguishes_hybrid_fallback_from_optical_selection() {
+    assert_eq!(alternate_provider(false, false), "OFA AER");
+    assert_eq!(alternate_provider(false, true), "OFA AER");
+    assert_eq!(alternate_provider(true, false), "Hybrid AER");
+    assert_eq!(alternate_provider(true, true), "OFA fallback");
+}
+
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
 /// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
 /// then count only the title's).
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
     if crate::vr::cadence::shown_fps().is_some() {
+        if crate::vr::alternate_selected() {
+            return (crate::vr::framegen::alternate_output(), alternate_label(), false, false);
+        }
+        if crate::vr::pd_fg_selected() && crate::vr::framegen::backend() != 0 {
+            return (crate::vr::framegen::multiplier(), "OFA", false, false);
+        }
         return (2, "DLSS", false, false);
     }
     if crate::streamline::active() && !crate::vr::active() {
@@ -683,7 +714,7 @@ mod sampler {
                 (n, sum) = (n + 1, sum + ms);
             }
             let eye_div = super::presents_per_frame();
-            let (each, _, _, streamline) = super::generation();
+            let (each, provider, _, streamline) = super::generation();
             let shown = if let Some(rate) = crate::vr::cadence::shown_fps() {
                 Some(rate)
             } else if streamline {
@@ -716,6 +747,9 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            if matches!(provider, super::ALTERNATE_OFA | super::ALTERNATE_HYBRID | super::ALTERNATE_FALLBACK) {
+                rows.push(line(provider, format!("{each}x"), Tone::Value));
+            }
             if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }

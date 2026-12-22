@@ -5,6 +5,7 @@
 #include <memory>
 #include <new>
 #include <utility>
+#include <vector>
 
 namespace larp_ofa {
 static bool same_device(ID3D12Device* device, ID3D12DeviceChild* object) {
@@ -53,36 +54,37 @@ struct Engine {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     Plan config;
+    bool guided;
     Parameters p;
     Driver driver;
     Pipeline pipeline;
     Commands pack, draw;
     ComPtr<ID3D12Fence> fence;
     uint64_t signal{};
-    Eye eyes[2];   // Destroy contexts before unloading the driver.
+    std::vector<Eye> eyes; // Fixed at construction. Release contexts before the driver.
     History history;
     UINT current{};
     std::atomic_bool stop{};
     std::atomic<HRESULT> startup{S_FALSE};
     std::atomic<UINT> stage{20};
 
-    Engine(const LarpOfaFrame& f, Plan plan, const D3D12_RESOURCE_DESC& d)
-        : device(f.device), queue(f.queue), config(plan),
-          p(Parameters::make(static_cast<UINT>(d.Width), d.Height, plan)) {}
+    Engine(const LarpOfaFrame& f, Plan plan, const D3D12_RESOURCE_DESC& d, bool hybrid)
+        : device(f.device), queue(f.queue), config(plan), guided(hybrid),
+          p(Parameters::make(static_cast<UINT>(d.Width), d.Height, plan)), eyes(plan.eyes) {}
 
-    bool matches(const LarpOfaFrame& f, Plan plan, const D3D12_RESOURCE_DESC& d) const {
+    bool matches(const LarpOfaFrame& f, Plan plan, const D3D12_RESOURCE_DESC& d, bool hybrid) const {
         return f.device == device.Get() && f.queue == queue.Get() &&
-               config.count == plan.count && config.divisor == plan.divisor &&
+               config == plan && guided == hybrid &&
                p.width == d.Width && p.height == d.Height;
     }
 
     void initialize() {
         driver.load();
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
-        pipeline.initialize(device.Get(), config.count);
+        pipeline.initialize(device.Get(), config, guided);
         pack.initialize(device.Get());
         draw.initialize(device.Get());
-        for (UINT i = 0; i < 2; ++i) {
+        for (UINT i = 0; i < config.eyes; ++i) {
             if (stop.load()) throw HRESULT_FROM_WIN32(ERROR_CANCELLED);
             stage.store(21 + 2*i);
             auto& e = eyes[i];
@@ -94,7 +96,7 @@ struct Engine {
             for (UINT k = 0; k < config.count; ++k) {
                 e.outputs[k] = texture(device.Get(), p.width, p.height, Color,
                                        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, Sampled);
-                device->CreateRenderTargetView(e.outputs[k].Get(), nullptr, pipeline.target(i, k));
+                device->CreateRenderTargetView(e.outputs[k].Get(), nullptr, pipeline.target(config.target_index(i, k)));
             }
             pipeline.bind(device.Get(), i, e.history, e.flow);
         }
@@ -114,7 +116,7 @@ struct Engine {
         ++signal;
     }
 
-    void generate(const LarpOfaFrame& f, LarpOfaResult& out) {
+    void generate(const LarpOfaFrame& f, LarpOfaResult& out, const LarpOfaGuide* guide) {
         out.hr = startup.load(std::memory_order_acquire);
         if (out.hr != S_OK) {
             out.stage = FAILED(out.hr) ? stage.load() : 2;
@@ -137,14 +139,20 @@ struct Engine {
             return;
         }
         current = 1 - current;
+        // Never mix raw stereo vectors into the optical path. Unavailable
+        // motion only changes this submission's shader, not its timeline.
+        if (guide && (!pipeline.hybrid || !valid_guide(*guide) ||
+            !supports_guide(guide->motion->GetDesc(), *guide) ||
+            !same_device(device.Get(), guide->motion))) guide = nullptr;
+        if (guided) pipeline.bind_motion(device.Get(), current, guide ? guide->motion : nullptr);
         out.stage = 31;
         ID3D12DescriptorHeap* heaps[] = {pipeline.descriptors.Get()};
         auto* list = pack.begin(pipeline.pack.Get());
-        for (UINT i = 0; i < 2; ++i) eyes[i].capture(list, current, f.color[i]);
+        for (UINT i = 0; i < config.eyes; ++i) eyes[i].capture(list, current, f.color[i]);
         if (step == Step::Interpolate) {
             list->SetDescriptorHeaps(1, heaps);
             list->SetComputeRootSignature(pipeline.root.Get());
-            for (UINT i = 0; i < 2; ++i) pipeline.record_pack(list, p, i, current, eyes[i].flow);
+            for (UINT i = 0; i < config.eyes; ++i) pipeline.record_pack(list, p, i, current, eyes[i].flow);
         }
         pack.submit(queue.Get());
         mark();
@@ -154,14 +162,18 @@ struct Engine {
             return;
         }
 
-        // Publish both pack operations before either queue wait. The two
-        // engines can work independently. All requested fractions share one
-        // flow calculation per eye, irrespective of the selected multiplier.
+        // Queue every pack before waiting. All fractions for a given eye
+        // share a single flow calculation, including a single-eye submission.
         out.stage = 32;
         for (auto& eye : eyes) eye.flow.execute(fence.Get(), signal);
         for (auto& eye : eyes) eye.flow.order_draw(queue.Get());
         out.stage = 33;
-        auto* render = draw.begin(pipeline.draw.Get());
+        auto* render = draw.begin(guide ? pipeline.hybrid.Get() : pipeline.draw.Get());
+        Parameters synthesis = p;
+        if (guide) {
+            synthesis.set_motion(*guide);
+            transition(render, guide->motion, Sampled, Pixel);
+        }
         render->SetDescriptorHeaps(1, heaps);
         render->SetGraphicsRootSignature(pipeline.root.Get());
         render->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -169,18 +181,19 @@ struct Engine {
         const D3D12_RECT rect{0, 0, LONG(p.width), LONG(p.height)};
         render->RSSetViewports(1, &viewport);
         render->RSSetScissorRects(1, &rect);
-        for (UINT i = 0; i < 2; ++i) {
-            pipeline.record_draw(render, p, i, current, eyes[i].flow, eyes[i].outputs, config);
+        for (UINT i = 0; i < config.eyes; ++i) {
+            pipeline.record_draw(render, synthesis, i, current, eyes[i].flow, eyes[i].outputs, config);
         }
+        if (guide) transition(render, guide->motion, Pixel, Sampled);
         draw.submit(queue.Get());
         mark();
         for (UINT k = 0; k < config.count; ++k) {
-            for (UINT i = 0; i < 2; ++i) out.pairs[k][i] = eyes[i].outputs[k].Get();
+            for (UINT i = 0; i < config.eyes; ++i) out.pairs[k][i] = eyes[i].outputs[k].Get();
         }
         history.commit(f.seq);
         out.count = config.count;
         out.hr = S_OK;
-        out.stage = 1;
+        out.stage = guided && !guide ? 6 : 1;
     }
 
     ~Engine() {
@@ -254,45 +267,61 @@ static bool launch(Handle& owner, bool startup) noexcept {
     CloseHandle(thread);
     return true;
 }
-} // namespace larp_ofa
 
-extern "C" int32_t __cdecl ofxr_ofa_submit_v1(void** handle, const LarpOfaFrame* input, LarpOfaResult* out) {
-    using namespace larp_ofa;
+static int32_t submit(Layout layout, void** handle, const LarpOfaFrame* input, LarpOfaResult* out,
+                      bool guided = false, const LarpOfaGuide* guide = nullptr) {
     if (!out || out->size != sizeof(*out)) return -1;
     *out = {sizeof(*out), 0, E_INVALIDARG, 10};
     try {
         Plan p;
-        if (!handle || !input || !plan(*input, p) || !input->device || !input->queue ||
-            !input->color[0] || !input->color[1] ||
+        if (!handle || !input || !plan(*input, p, layout) || !p.valid_inputs(*input) ||
+            !input->device || !input->queue ||
             input->queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
             !same_device(input->device, input->queue)) return -1;
         const auto d = input->color[0]->GetDesc();
-        const auto r = input->color[1]->GetDesc();
         out->stage = 11;
-        if (!supported(d) || !supported(r) || d.Width != r.Width || d.Height != r.Height ||
-            !same_device(input->device, input->color[0]) ||
-            !same_device(input->device, input->color[1])) return -1;
+        if (!supported(d) || !same_device(input->device, input->color[0])) return -1;
+        if (layout == Layout::Stereo) {
+            const auto r = input->color[1]->GetDesc();
+            if (!supported(r) || d.Width != r.Width || d.Height != r.Height ||
+                !same_device(input->device, input->color[1])) return -1;
+        }
         auto* current = static_cast<Handle*>(*handle);
-        if (current && !(*current)->matches(*input, p, d)) {
+        if (current && !(*current)->matches(*input, p, d, guided)) {
             ofxr_ofa_destroy_v1(current);
             *handle = current = nullptr;
         }
         if (!current) {
             out->stage = 12;
-            auto created = std::make_unique<Handle>(std::make_shared<Engine>(*input, p, d));
+            auto created = std::make_unique<Handle>(std::make_shared<Engine>(*input, p, d, guided));
             if (!launch(*created, true)) { out->hr = E_FAIL; return -1; }
             *handle = created.release();
             out->stage = 2;
             out->hr = S_FALSE;
             return 0;
         }
-        (*current)->generate(*input, *out);
+        (*current)->generate(*input, *out, guide);
         if (out->stage == 4) return 0;
         return FAILED(out->hr) ? -1 : out->count ? 1 : 0;
     } catch (HRESULT hr) { out->hr = hr; }
     catch (const std::bad_alloc&) { out->hr = E_OUTOFMEMORY; }
     catch (...) { out->hr = E_FAIL; }
     return -1;
+}
+
+} // namespace larp_ofa
+
+extern "C" int32_t __cdecl ofxr_ofa_submit_v1(void** handle, const LarpOfaFrame* input, LarpOfaResult* out) {
+    return larp_ofa::submit(larp_ofa::Layout::Stereo, handle, input, out);
+}
+
+extern "C" int32_t __cdecl ofxr_ofa_submit_eye_v1(void** handle, const LarpOfaFrame* input, LarpOfaResult* out) {
+    return larp_ofa::submit(larp_ofa::Layout::Single, handle, input, out);
+}
+
+extern "C" int32_t __cdecl ofxr_ofa_submit_hybrid_eye_v1(
+    void** handle, const LarpOfaFrame* input, const LarpOfaGuide* guide, LarpOfaResult* out) {
+    return larp_ofa::submit(larp_ofa::Layout::Single, handle, input, out, true, guide);
 }
 
 extern "C" void __cdecl ofxr_ofa_destroy_v1(void* handle) {
