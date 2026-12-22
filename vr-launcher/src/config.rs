@@ -230,7 +230,7 @@ impl Default for LauncherConfig {
             dlss_nr_mode: 0,
             dlss_nr_style: 2,
             rt_mode: 1,
-            rt_per_eye: false,
+            rt_per_eye: true,
             console_profile: 0,
             perf_overlay: 1,
             ipd_mm: 63.0,
@@ -253,9 +253,9 @@ impl Default for LauncherConfig {
             mip_bias: 0,
             dlss_preset: 0,
             ram_trim: 0,
-            level_recenter: false,
-            pitched_yaw: false,
-            osr_cabin: false,
+            level_recenter: true,
+            pitched_yaw: true,
+            osr_cabin: true,
             pose_export: false,
             skip_intro: true,
             nonlinear_outer: 0,
@@ -786,9 +786,9 @@ impl LauncherConfig {
         cfg.mip_bias = get_i32(&env, "mip_bias", 0).clamp(0, 5);
         cfg.dlss_preset = get_i32(&env, "dlss_preset", 0).clamp(0, 2);
         cfg.ram_trim = get_i32(&env, "ram_trim", 0).clamp(0, 2);
-        cfg.level_recenter = get_i32(&env, "level_recenter", 0) == 1;
-        cfg.pitched_yaw = get_i32(&env, "pitched_yaw", 0) == 1;
-        cfg.osr_cabin = get_i32(&env, "osr_cabin", 0) == 1;
+        cfg.level_recenter = get_i32(&env, "level_recenter", i32::from(cfg.level_recenter)) == 1;
+        cfg.pitched_yaw = get_i32(&env, "pitched_yaw", i32::from(cfg.pitched_yaw)) == 1;
+        cfg.osr_cabin = get_i32(&env, "osr_cabin", i32::from(cfg.osr_cabin)) == 1;
         cfg.pose_export = get_i32(&env, "pose_export", 0) != 0;
         cfg.skip_intro = get_i32(&env, "skip_intro", 1) != 0;
         if cfg.stereo_mode == 8 {
@@ -1264,11 +1264,7 @@ mod tests {
         let mut c = LauncherConfig::load();
         c.install_dir = root;
         c.game_dir.clear();
-        assert!(!c.level_recenter && !c.pitched_yaw && !c.osr_cabin && !c.rt_per_eye);
-        c.level_recenter = true;
-        c.pitched_yaw = true;
-        c.osr_cabin = true;
-        c.rt_per_eye = true;
+        assert!(c.level_recenter && c.pitched_yaw && c.osr_cabin && c.rt_per_eye);
         let ofa = FrameGeneration { backend: 1, multiplier: 4, ofa_resolution: 25 };
         c.sync_vr_preferences(5, 1, ofa, 1, c.alternate);
         c.save().unwrap();
@@ -1286,6 +1282,13 @@ mod tests {
         assert_eq!(saved.framegen, ofa);
         assert_eq!(saved.reconstruction_framework, 1);
         assert_eq!(saved.fps_lock, 3);
+        saved.level_recenter = false;
+        saved.pitched_yaw = false;
+        saved.osr_cabin = false;
+        saved.rt_per_eye = false;
+        saved.save().unwrap();
+        let off = LauncherConfig::load();
+        assert!(!off.level_recenter && !off.pitched_yaw && !off.osr_cabin && !off.rt_per_eye);
     }
 
     #[test]

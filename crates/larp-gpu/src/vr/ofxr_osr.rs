@@ -228,7 +228,7 @@ impl Controller {
         static CABIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let flags = cabin_flags(
             matches!(entry, Entry::V2(_)),
-            super::in_vehicle() && *CABIN.get_or_init(|| std::env::var("LARP_OSR_CABIN").as_deref() == Ok("1")),
+            super::in_vehicle() && *CABIN.get_or_init(|| std::env::var("LARP_OSR_CABIN").map_or(true, |v| v == "1")),
             super::third_person_active(),
         );
         let cabin_reset = self.cabin_reset(fresh.seq, flags)?;

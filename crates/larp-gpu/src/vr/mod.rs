@@ -29,7 +29,7 @@ mod center;
 
 pub fn level_recenter() -> bool {
     static LEVEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("LARP_LEVEL_RECENTER").as_deref() == Ok("1"))
+    *LEVEL.get_or_init(|| std::env::var("LARP_LEVEL_RECENTER").map_or(true, |v| v == "1"))
 }
 
 pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
@@ -470,7 +470,7 @@ static WAIT_LAST_MS: AtomicU64 = AtomicU64::new(0);
 /// (GI history reset every frame: stops GI ghosting but makes RT shadows grainy).
 static RT_HISTORY_FIX: AtomicU32 = AtomicU32::new(1);
 /// Saved preference. Changing the command list path or title patches requires a restart.
-static RT_PER_EYE: AtomicBool = AtomicBool::new(false);
+static RT_PER_EYE: AtomicBool = AtomicBool::new(true);
 /// RT reflection denoiser history length in frames when the fix is on (`0` = game default,
 /// `1` = no accumulation + camera cut). Shorter = less cross-eye ghosting, more noise.
 static RT_REFL_HISTORY: AtomicU32 = AtomicU32::new(4);

@@ -126,9 +126,11 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
     }
 
     if vr_mode {
-        if !nonlinear && cfg.level_recenter { cmd.env("LARP_LEVEL_RECENTER", "1"); }
-        if !nonlinear && cfg.pitched_yaw { cmd.env("LARP_PITCHED_YAW", "1"); }
-        if !nonlinear && cfg.osr_cabin { cmd.env("LARP_OSR_CABIN", "1"); }
+        if !nonlinear {
+            cmd.env("LARP_LEVEL_RECENTER", if cfg.level_recenter { "1" } else { "0" });
+            cmd.env("LARP_PITCHED_YAW", if cfg.pitched_yaw { "1" } else { "0" });
+            cmd.env("LARP_OSR_CABIN", if cfg.osr_cabin { "1" } else { "0" });
+        }
         cmd.env("LARP_VR", "1");
         cmd.env("LARP_VR_HEAD", "1");
         cmd.env("LARP_VR_MAX_EYE", "auto");

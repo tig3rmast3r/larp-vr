@@ -2797,6 +2797,8 @@ mod tests {
         let s = guard.as_mut().unwrap();
         s.menu.page = VR_PAGE;
         vr::set_stereo_mode(3);
+        assert_eq!(vr_current_idx(s, VrRow::RtPerEye), 1);
+        vr_apply(s, VrRow::RtPerEye, 0);
         assert_eq!(vr_current_idx(s, VrRow::RtPerEye), 0);
         vr_apply(s, VrRow::RtPerEye, 1);
         assert_eq!(vr_current_idx(s, VrRow::RtPerEye), 1);

@@ -173,16 +173,16 @@ export component MainWindow inherits Window {
     in-out property <int> dlss-nr-mode: 0;
     in-out property <int> dlss-nr-style: 2;
     in-out property <int> rt-mode: 1;
-    in-out property <bool> rt-per-eye: false;
+    in-out property <bool> rt-per-eye: true;
     private property <bool> show-rt-per-eye: root.aer-reconstruction || root.stereo-mode == 3 || root.alternate-aer;
     in-out property <int> console-profile: 0;
     in-out property <int> perf-overlay: 1;
     in-out property <int> ipd-tenths: 630; // 63.0 mm
     in-out property <bool> roomstep: true;
     in-out property <int> veh-tilt-pct: 100;
-    in-out property <bool> level-recenter: false;
-    in-out property <bool> pitched-yaw: false;
-    in-out property <bool> osr-cabin: false;
+    in-out property <bool> level-recenter: true;
+    in-out property <bool> pitched-yaw: true;
+    in-out property <bool> osr-cabin: true;
     in-out property <bool> pose-export: false;
     in-out property <bool> skip-intro: true;
 

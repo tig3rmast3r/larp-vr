@@ -195,7 +195,7 @@ fn vehicle_basis(f: &[[f32; 4]; 4], hd_yaw: f32, hd_pitch: f32, tilt_scale: f32)
 
 fn pitched_yaw() -> bool {
     static PITCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PITCHED.get_or_init(|| std::env::var("LARP_PITCHED_YAW").as_deref() == Ok("1"))
+    *PITCHED.get_or_init(|| std::env::var("LARP_PITCHED_YAW").map_or(true, |v| v == "1"))
 }
 
 /// On foot, the stick pitches the base camera. Turn around that camera's

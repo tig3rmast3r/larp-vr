@@ -22,7 +22,7 @@ Lucia tracking has been tested with simulated alternate skeletons. In-game confi
 
 The launcher still runs Nonlinear AFW + DLSS FG from its separate executable. To carry that build forward, pass `-NonlinearPackage` with the path to a trusted dual-executable release ZIP when running `Build-Standalone-Zip.ps1`. Select regular AER to use OSR, OFA or per-eye histories. The launcher remembers those choices while the nonlinear executable runs.
 
-The launcher's optional **OSR cabin correction** applies to first-person vehicles. Enable it before launch or set `LARP_OSR_CABIN=1`. Level recenter and third-person rotation are independent startup options. All three default to off.
+The launcher's optional **OSR cabin correction** applies to first-person vehicles. It starts enabled, as do level recenter and third-person view rotation. Turn each off in the launcher or set its environment variable to 0 for direct launches. Existing preferences are preserved.
 
 In the launcher's VR page, select **AER + Reconstruction** (mode 2) or **AER + Reconstruction + FrameGen** (mode 5). Immediately below, choose **AFW** or **OSR** under **Reconstruction Framework**. Older profiles use AFW until a different choice is saved. You can also switch in **F10 → VR → Reconstruction Framework** during play. Confirm the choice and close the menu. The display worker finishes the current submission and starts fresh reconstruction and interpolation histories. Allow a few real frames for warm-up. Your generator, multiplier and quality stay selected. The choice is saved for the next launch.
 
@@ -56,7 +56,7 @@ During stereo gameplay, OFA paces real frames at the headset refresh divided by 
 In `vr.log`, look for `OFA Medium` with `rc=1` and `intermediates=1`, `2` or `3`. Switching generator or quality starts new history. Mode 2 keeps only reconstruction. Kestrel Hybrid keeps its existing DLSS options.
 ## Per-eye ray tracing history
 
-**Graphics & Advanced → FIX RT GI and Reflection flickering** is off by default and available for Synced Stereo, Alternate AER and both AER reconstruction modes. It keeps separate GI and reflection histories for the two eyes. In Synced Stereo the right eye traces its own screen probes while the two passes can still share world-space caches.
+**Graphics & Advanced → FIX RT GI and Reflection flickering** is on by default and available for Synced Stereo, Alternate AER and both AER reconstruction modes. It keeps separate GI and reflection histories for the two eyes. In Synced Stereo the right eye traces its own screen probes while the two passes can still share world-space caches.
 
 The launcher and **F10 → VR Adv** save the same `rt_per_eye` preference in `vr_settings.ini`. The game reads it on startup, including launches through `Launch-VR.cmd`. Restart after changing the fix or switching into a supported projection from another mode. While the fix is selected the launcher hides **Deferred Command Lists** and the game disables deferred recording automatically. Turning the fix off restores the launcher's saved choice and exposes the original RT history controls in F10.
 
@@ -206,7 +206,7 @@ These features draw on ideas from [Kestrel Next v0.20.1](https://github.com/nian
 | Toggle **First / Third Person** | `F7` | `F10 → VR → Camera Perspective` |
 | Toggle **Performance Overlay** | `F9` | `F10 → VR → Performance Overlay` |
 
-**Third-person local yaw** (`LARP_PITCHED_YAW=1`) rotates the on-foot camera around its tilted up axis when looking sideways after stick pitch. Aiming and vehicle cameras retain their original transforms. This and level recentering are independent launch options, both off by default.
+**Third-person local yaw** (`LARP_PITCHED_YAW=1`) rotates the on-foot camera around its tilted up axis when looking sideways after stick pitch. Aiming and vehicle cameras retain their original transforms. This and level recentering are independent launch options, both on by default.
 
 **Level recenter** (`LARP_LEVEL_RECENTER=1`) sets the current head position and horizontal forward direction once. Look toward the direction you want to face and press **F8**, use the gamepad shortcut, or select **F10 → VR → Recenter VR View**. The horizon stays level when you straighten your head. A tilted head at reset does not tilt the world. The request waits for fresh tracking and a usable horizontal direction if you are looking straight up or down. SteamVR changes to the OpenXR LOCAL space use the same level origin when the change takes effect.
 
