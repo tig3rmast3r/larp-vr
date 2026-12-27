@@ -135,6 +135,7 @@ fn native_hybrid_gpu() {
                     let result = fg.display(
                         device,
                         &queue,
+                        None,
                         input,
                         colors,
                         &guides,

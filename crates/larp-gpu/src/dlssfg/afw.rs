@@ -310,6 +310,7 @@ impl Interpolator {
                     k,
                     previous.is_none(),
                     !pair.vectors,
+                    false,
                 );
                 if res.is_err() {
                     break;

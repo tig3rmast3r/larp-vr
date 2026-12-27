@@ -144,13 +144,13 @@ pub(super) fn presents_per_frame() -> f32 {
     }
 }
 
-const ALTERNATE_OFA: &str = "OFA AER";
+const ALTERNATE_DLSS: &str = "DLSS FG AER";
 const ALTERNATE_HYBRID: &str = "Hybrid AER";
 const ALTERNATE_FALLBACK: &str = "OFA fallback";
 
 fn alternate_provider(hybrid: bool, fallback: bool) -> &'static str {
     match (hybrid, fallback) {
-        (false, _) => ALTERNATE_OFA,
+        (false, _) => ALTERNATE_DLSS,
         (true, false) => ALTERNATE_HYBRID,
         (true, true) => ALTERNATE_FALLBACK,
     }
@@ -159,15 +159,15 @@ fn alternate_provider(hybrid: bool, fallback: bool) -> &'static str {
 pub(super) fn alternate_label() -> &'static str {
     use crate::vr::framegen;
     if crate::vr::native_stereo() {
-        return if crate::vr::native_rate()==1 {"Native"} else if framegen::alternate_fallback() {"Native OFA"} else {"Native Hybrid"};
+        return if crate::vr::native_rate()==1 {"Native"} else if crate::vr::native_dlss() {"Native DLSS FG"} else if framegen::alternate_fallback() {"Native OFA"} else {"Native Hybrid"};
     }
     alternate_provider(framegen::alternate_hybrid(), framegen::alternate_fallback())
 }
 
 #[test]
-fn alternate_provider_distinguishes_hybrid_fallback_from_optical_selection() {
-    assert_eq!(alternate_provider(false, false), "OFA AER");
-    assert_eq!(alternate_provider(false, true), "OFA AER");
+fn alternate_provider_distinguishes_hybrid_fallback_from_dlss() {
+    assert_eq!(alternate_provider(false, false), "DLSS FG AER");
+    assert_eq!(alternate_provider(false, true), "DLSS FG AER");
     assert_eq!(alternate_provider(true, false), "Hybrid AER");
     assert_eq!(alternate_provider(true, true), "OFA fallback");
 }
@@ -750,8 +750,8 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
-            if matches!(provider, super::ALTERNATE_OFA | super::ALTERNATE_HYBRID | super::ALTERNATE_FALLBACK) {
-                rows.push(line(provider, format!("{each}x"), Tone::Value));
+            if matches!(provider, super::ALTERNATE_DLSS | super::ALTERNATE_HYBRID | super::ALTERNATE_FALLBACK) {
+                rows.push(line(provider, format!("{}x", each * 2), Tone::Value));
             }
             if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));

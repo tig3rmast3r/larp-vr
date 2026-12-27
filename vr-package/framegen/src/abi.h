@@ -9,6 +9,9 @@
 #pragma comment(linker, "/EXPORT:ofxr_ofa_submit_hybrid_eye_v1,@4")
 #pragma comment(linker, "/EXPORT:ofxr_ofa_begin_hybrid_eye_v1,@5")
 #pragma comment(linker, "/EXPORT:ofxr_ofa_draw_hybrid_phase_v1,@6")
+#pragma comment(linker, "/EXPORT:ofxr_ofa_begin_hybrid_eye_v2,@7")
+#pragma comment(linker, "/EXPORT:ofxr_ofa_draw_hybrid_phase_v2,@8")
+#pragma comment(linker, "/EXPORT:ofxr_ofa_submit_hybrid_eye_v2,@9")
 #define OFXR_OFA_API
 #else
 #define OFXR_OFA_API __declspec(dllimport)
@@ -73,6 +76,19 @@ OFXR_OFA_API int32_t __cdecl ofxr_ofa_begin_hybrid_eye_v1(
     void** handle, const LarpOfaFrame*, const LarpOfaGuide*, LarpOfaResult*);
 OFXR_OFA_API int32_t __cdecl ofxr_ofa_draw_hybrid_phase_v1(
     void* handle, uint64_t seq, uint32_t slot, ID3D12Resource* motion);
+// Optional depth for the same eye, render extent and sampling grid as motion.
+// R32_FLOAT, R32_TYPELESS or R32G8X24_TYPELESS (depth plane only)
+// in NON_PIXEL_SHADER_RESOURCE. Inverted = 1 for
+// reverse Z. Missing or unsupported depth preserves motion-only Hybrid.
+// Both resources are borrowed through the last phase's display fence.
+OFXR_OFA_API int32_t __cdecl ofxr_ofa_submit_hybrid_eye_v2(
+    void** handle, const LarpOfaFrame*, const LarpOfaGuide*, ID3D12Resource* depth,
+    uint32_t inverted, LarpOfaResult*);
+OFXR_OFA_API int32_t __cdecl ofxr_ofa_begin_hybrid_eye_v2(
+    void** handle, const LarpOfaFrame*, const LarpOfaGuide*, ID3D12Resource* depth,
+    uint32_t inverted, LarpOfaResult*);
+OFXR_OFA_API int32_t __cdecl ofxr_ofa_draw_hybrid_phase_v2(
+    void* handle, uint64_t seq, uint32_t slot, ID3D12Resource* motion, ID3D12Resource* depth);
 OFXR_OFA_API void __cdecl ofxr_ofa_destroy_v1(void* handle);
 
 #ifdef __cplusplus

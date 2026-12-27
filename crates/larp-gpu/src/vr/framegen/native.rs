@@ -97,6 +97,9 @@ type Shape = (u64, u32, i32);
 pub(in crate::vr) struct Native {
     pub settings: (u32, u32),
     eyes: [Eye; 2],
+    dlss: Option<crate::dlssfg::native::Stereo>,
+    gaps: u64,
+    waiting_since: Option<u64>,
     phased: bool,
     last: Option<(Input, u64, Shape)>,
     pending: VecDeque<(Output, f32)>,
@@ -113,13 +116,13 @@ pub(in crate::vr) struct Native {
 impl Native {
     pub(in crate::vr) fn new(settings: (u32, u32)) -> Self {
         STATE.store(0, Relaxed);
-        vr_log(&format!(
-            "vr: Native Stereo {}x, paired real eyes, Hybrid {}%",
-            settings.0, settings.1
-        ));
-        let phased = settings.0 >= 3 && super::API.get_or_init(super::load)
+        // Quality zero selects NGX. Hybrid always has a nonzero OFA percentage.
+        let dlss = settings.1 == 0 && settings.0 > 1;
+        vr_log(&format!("vr: Native Stereo {}x, paired real eyes, {}",
+            settings.0, if dlss {"DLSS FG".into()} else {format!("Hybrid {}%",settings.1)}));
+        let phased = !dlss && settings.0 >= 3 && super::API.get_or_init(super::load)
             .as_ref().is_ok_and(|api| api.phased.is_some());
-        if settings.0 >= 3 {
+        if !dlss && settings.0 >= 3 {
             vr_log(if phased { "vr: Native Hybrid synthesis per phase" }
                    else { "vr: Native Hybrid batch (legacy provider)" });
         }
@@ -127,6 +130,9 @@ impl Native {
             settings,
             phased,
             eyes: Default::default(),
+            dlss: dlss.then(Default::default),
+            gaps: 0,
+            waiting_since: None,
             last: None,
             pending: VecDeque::new(),
             previous_right: None,
@@ -145,6 +151,7 @@ impl Native {
         }
         self.pending.clear();
         self.previous_right = None;
+        if let Some(ng) = &mut self.dlss { ng.interrupt(); }
         self.last_capture = None;
         self.spacing_ns = 0;
         self.shown_phase = None;
@@ -153,7 +160,7 @@ impl Native {
             eye.pose = None;
             eye.endpoint = None;
         }
-        if !self.broken {
+        if !self.broken && !(self.dlss.is_some() && STATE.load(Relaxed)==4) {
             STATE.store(0, Relaxed);
         }
     }
@@ -167,14 +174,15 @@ impl Native {
     }
     pub(in crate::vr) fn report(&self) {
         vr_log(&format!(
-            "vr: Native Stereo {}x [pairs,hybrid,ofa,intermediates,real,resets]={:?}",
-            self.settings.0, self.stats
+            "vr: Native Stereo {}x [pairs,{},ofa,intermediates,real,resets]={:?} gaps={}",
+            self.settings.0, if self.dlss.is_some() {"dlssg"} else {"hybrid"}, self.stats, self.gaps
         ));
     }
     pub(in crate::vr) fn display(
         &mut self,
         device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
+        list: Option<&windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList>,
         input: Input,
         colors: [&ID3D12Resource; 2],
         guidance: &[Option<DepthSnapshot>; 2],
@@ -222,6 +230,7 @@ impl Native {
                 }
             }
             self.spacing_ns = self.spacing_ns.max(period);
+            let prior = self.last.map(|(p,_,_)|p.poses);
             self.last = Some((input, now, shape));
             if rate > 1 && !self.broken {
                 // Native order before a possible eye swap is Lprev,Rprev,L,R.
@@ -245,6 +254,66 @@ impl Native {
                     d.depth = None;
                     d
                 });
+                if let Some(ng) = &mut self.dlss {
+                    // Let the game run freely on prolonged guide loss. A later
+                    // consecutive pair can re-prime NGX and restore pacing.
+                    let since = *self.waiting_since.get_or_insert(now);
+                    let waiting = waiting_state(since, now);
+                    if waiting == 4 && STATE.load(Relaxed)!=4 {
+                        vr_log("vr: Native DLSS FG waiting for consecutive guides, releasing rate lock");
+                    }
+                    // Both real inputs must come from this same update, and each
+                    // field must refer to the prior render of the same eye.
+                    let [Some(a),Some(b)] = guidance.each_ref().map(Option::as_ref) else {
+                        self.interrupt();
+                        STATE.store(waiting,Relaxed);
+                        return None;
+                    };
+                    let pair = [a,b];
+                    let valid = super::matches_middle(pair[1-first],Some(pair[first]))
+                        && pair[0].render == pair[1].render
+                        && pair.iter().enumerate().all(|(i,d)| !d.reset && d.depth.is_some()
+                            && d.motion.is_some() && d.cam_mtx.is_some()
+                            && d.motion_stamp.is_some_and(|s| (s.recording & 1) as usize == (i ^ first))
+                            && (d.near.to_bits() & 1) as usize == (i ^ first));
+                    let follows = ordered && pair.iter().enumerate().all(|(i,d)|
+                        self.eyes[i].endpoint.is_some_and(|p| p.precedes(d,2)));
+                    for (eye,d) in self.eyes.iter_mut().zip(pair) {
+                        eye.endpoint=super::Endpoint::of(d);
+                    }
+                    if !valid {
+                        self.gaps+=1;
+                        if self.gaps.is_power_of_two() {
+                            vr_log(&format!("vr: Native DLSS FG guide gaps={} (seq,reset,depth,motion,cam)={:?}",
+                                self.gaps,pair.map(|d|(d.seq,d.reset,d.depth.is_some(),d.motion.is_some(),d.cam_mtx.is_some()))));
+                        }
+                        ng.interrupt();
+                        STATE.store(waiting,Relaxed);
+                        return None;
+                    }
+                    if !follows { ng.interrupt(); }
+                    let list=list.expect("Native DLSS FG requires the open VR command list");
+                    match ng.record(list,colors,pair,rate-1) {
+                        Ok(images) if !images.is_empty() && prior.is_some() && follows => {
+                            let old=prior.unwrap();
+                            for (k,images) in images.into_iter().enumerate() {
+                                let t=(k+1) as f32 / rate as f32;
+                                let poses=std::array::from_fn(|i|super::q_nlerp(old[i],input.poses[i],t));
+                                self.pending.push_back((Output{images,poses,extra:true},t));
+                            }
+                            self.waiting_since=None;
+                            self.stats[1]+=1;
+                            self.endpoint_due=true;
+                            STATE.store(1,Relaxed);
+                        }
+                        Ok(_) => STATE.store(waiting,Relaxed),
+                        Err(e) => {
+                            self.broken=true;
+                            STATE.store(2,Relaxed);
+                            vr_log(&format!("vr: Native DLSS FG disabled, real pairs only: {e}"));
+                        }
+                    }
+                } else {
                 let mut guides = guidance.clone();
                 if !both {
                     for d in guides.iter_mut().flatten() {
@@ -286,6 +355,7 @@ impl Native {
                     }
                     self.endpoint_due = true;
                 }
+                }
             }
         }
         if self.endpoint_due {
@@ -322,11 +392,20 @@ impl Native {
         None
     }
 }
+fn waiting_state(since: u64, now: u64) -> u32 {
+    if now.saturating_sub(since) >= 1000 { 4 } else { 0 }
+}
 fn phase_at(age: u64, period: u64, spacing: u64) -> usize {
     (age.saturating_add(period / 2) / spacing.max(period).max(1)) as usize
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_dlss_count_releases_cap_only_on_sustained_loss() {
+        assert_eq!(super::waiting_state(100,1099),0);
+        assert_eq!(super::waiting_state(100,1100),4);
+        assert_eq!(super::waiting_state(1200,1201),0);
+    }
     #[test]
     fn native_intervals_are_stereo_pair_intervals() {
         for rate in 1..=4 {

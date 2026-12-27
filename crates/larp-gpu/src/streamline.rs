@@ -388,7 +388,19 @@ pub(crate) fn init(device: &ID3D12Device) {
 pub(crate) fn load_mfg_unlocker() {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
-        let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
+        let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").or_else(|| {
+            // The optional VR runtime uses the same pinned file as get-runtimes.ps1.
+            // Flat launches keep the existing explicit opt-in via LARP_MFG_UNLOCKER.
+            if std::env::var("LARP_VR").as_deref() != Ok("1") { return None; }
+            let file = std::env::current_exe().ok()?.parent()?.join("mfg").join("MFGUnlocker.dll");
+            if std::fs::metadata(&file).ok()?.len() != 15880704 { return None; }
+            let bytes = std::fs::read(&file).ok()?;
+            if blake3::hash(&bytes).to_hex().as_str() != "75930b9781f1c061b26d9b4f6de4a9d52ec0e0ea047d12337c8494572062d4c1" {
+                tracing::warn!("VR: skipping unrecognized MFGUnlocker.dll");
+                return None;
+            }
+            Some(file.into_os_string())
+        }).filter(|p| !p.is_empty()) else { return };
         if dlss_int8_wanted() && dlss_int8_fg() {
             tracing::info!(
                 "MFG Unlocker: not loaded; DLSS INT8 provides frame generation (the two crash together; LARP_DLSS_INT8_FG)"

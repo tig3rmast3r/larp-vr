@@ -25,7 +25,9 @@ pushd "%TEMP%\larp-ofa"
 fxc.exe /nologo /T vs_5_1 /E FullscreenTriangleVS /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect /Vn TriangleShader /Fh triangle.h "%SOURCE%ofa.hlsl"
 fxc.exe /nologo /T cs_5_1 /E PackNvidiaFlowInput /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect /Vn PackShader /Fh pack.h "%SOURCE%ofa.hlsl"
 fxc.exe /nologo /T ps_5_1 /E SynthesizeNvidiaMidpointPS /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect /Vn SynthesizeShader /Fh synthesize.h "%SOURCE%ofa.hlsl"
-fxc.exe /nologo /T ps_5_1 /E SynthesizeHybridNvidiaMidpointPS /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /D XRFG_HYBRID_NO_DEPTH_SEARCH=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect /Vn HybridShader /Fh hybrid.h "%SOURCE%hybrid.hlsl"
+fxc.exe /nologo /T cs_5_1 /E ClearDepthSplat /D XRFG_DEPTH_SPLAT=1 /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect /Vn ClearSplatShader /Fh ClearSplat.h "%SOURCE%hybrid.hlsl"
+fxc.exe /nologo /T cs_5_1 /E BuildDepthSplat /D XRFG_DEPTH_SPLAT=1 /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect /Vn BuildSplatShader /Fh BuildSplat.h "%SOURCE%hybrid.hlsl"
+fxc.exe /nologo /T ps_5_1 /E SynthesizeHybridNvidiaMidpointPS /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect /Vn HybridShader /Fh hybrid.h "%SOURCE%hybrid.hlsl"
 set "OPTIONS=/nologo /std:c++20 /utf-8 /EHsc /MD /O2 /DNDEBUG /DNOMINMAX /DWIN32_LEAN_AND_MEAN"
 cl %OPTIONS% /I. /LD "%SOURCE%adapter.cpp" /Fe:ofxr_ofa.dll /link d3d12.lib /OPT:REF,ICF /Brepro
 cl %OPTIONS% "%SOURCE%tests.cpp" ofxr_ofa.lib /Fe:ofa_tests.exe
@@ -33,7 +35,7 @@ cl %OPTIONS% "%SOURCE%tests.cpp" ofxr_ofa.lib /Fe:ofa_tests.exe
 popd
 ```
 
-This compiles the four shaders, embeds them in `ofxr_ofa.dll` and runs
+This compiles the six shaders, embeds them in `ofxr_ofa.dll` and runs
 the CPU tests. They cover six stereo and six single-eye configurations,
 input validation, render target indexing, interpolation fractions, repeated
 frames and separate history discontinuities for each eye.
@@ -62,7 +64,7 @@ in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE` on a direct queue.
   one optical flow context, two history images and its own output textures.
   Results occupy `pairs[k][0]` only. The other column remains null. The 2×
   mode returns the halfway image. The 4× mode returns quarter, half and
-  three-quarter images in that order. A 3× request is invalid for this call.
+  three-quarter images in that order. A 3× request returns two images.
 - `ofxr_ofa_submit_hybrid_eye_v1` has the same mono timing. Its optional
   40-byte guide describes the fresh eye's corrected SR motion field in
   non-pixel shader resource state. The provider reads it directly on the
@@ -70,13 +72,26 @@ in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE` on a direct queue.
   leased through the display fence. A missing or unsuitable guide uses
   ordinary optical interpolation on the same history.
 
-Hybrid uses the OFXR NVIDIA single-direction shader without a depth search.
+The optional v2 calls add the same eye's render-resolution depth buffer and
+a reverse-Z flag. Native Stereo uses the phased API at 3× and 4×. Native 2×
+and Alternate AER use the batch API. The depth and corrected motion leases
+must share the same eye, render extent and sampling phase. Both enter and
+leave the provider in NON_PIXEL_SHADER_RESOURCE. Keep them through the last
+display fence and supply the same resources for every phase of a pair.
+
+With valid R32_FLOAT, R32_TYPELESS or R32G8X24_TYPELESS depth, the provider
+reads only the floating-point depth plane and projects the
+nearest surfaces onto each intermediate and the previous real image once
+per pair. It marks background samples bordering a nearer moving surface.
+The pixel shader uses those maps to reject occluded color and to resolve
+motion across depth edges. A missing depth buffer retains guided Hybrid.
+A missing motion guide falls back to optical flow.
 The host validates the intervening eye and pose tag against the pair actually
 presented. Raw motion from the previous opposite eye cannot be substituted.
 The single guide is shared by all fractions. Scale converts raw motion
 to output pixels and the jitter shifts the sampling grid only. The shader
 clamps to the active render extent even when the allocation has padding.
-Depth, inset, HUD mask and synthetic camera passes stay disabled.
+Inset, HUD mask and synthetic camera passes stay disabled.
 
 Increment `seq` by one per real input **on that handle**. For alternating
 eyes, pass L1, R1, L2, R2 with sequences 1, 1, 2, 2. A gap or reset primes
@@ -107,6 +122,7 @@ vectors in place of driver-generated flow.
 | 4 | Previous work outstanding, next input restarts history |
 | 5 | Repeated sequence |
 | 6 | Hybrid returned optical-only images in chronological order |
+| 7 | Hybrid used same-eye motion and depth (v2) |
 | 10–12 | Invalid arguments, input layout or setup failure |
 | 20–24 | Driver, pipeline or per-eye initialization failure |
 | 30–33 | Device, capture, optical flow or composition failure |

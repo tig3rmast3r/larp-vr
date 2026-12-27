@@ -66,6 +66,7 @@ struct Engine {
     bool phased{};
     uint64_t phaseSeq{};
     LarpOfaGuide phaseGuide{}; // borrowed from the host, validated again on each draw
+    DepthGuide phaseDepth{};
     UINT current{};
     std::atomic_bool stop{};
     std::atomic<HRESULT> startup{S_FALSE};
@@ -119,8 +120,10 @@ struct Engine {
         ++signal;
     }
 
-    void generate(const LarpOfaFrame& f, LarpOfaResult& out, const LarpOfaGuide* guide, bool split) {
+    void generate(const LarpOfaFrame& f, LarpOfaResult& out, const LarpOfaGuide* guide, bool split,
+                  DepthGuide depth) {
         phased = false;
+        phaseDepth = {};
         out.hr = startup.load(std::memory_order_acquire);
         if (out.hr != S_OK) {
             out.stage = FAILED(out.hr) ? stage.load() : 2;
@@ -148,7 +151,11 @@ struct Engine {
         if (guide && (!pipeline.hybrid || !valid_guide(*guide) ||
             !supports_guide(guide->motion->GetDesc(), *guide) ||
             !same_device(device.Get(), guide->motion))) guide = nullptr;
-        if (guided) pipeline.bind_motion(device.Get(), current, guide ? guide->motion : nullptr);
+        if (!guide || !depth.image || depth.inverted > 1 ||
+            !supports_depth(depth.image->GetDesc(), *guide) ||
+            !same_device(device.Get(), depth.image)) depth = {};
+        if (depth.image && !pipeline.prepare_depth(device.Get(), *guide, config.count)) depth = {};
+        if (guided) pipeline.bind_guides(device.Get(), current, guide ? guide->motion : nullptr, depth.image);
         out.stage = 31;
         ID3D12DescriptorHeap* heaps[] = {pipeline.descriptors.Get()};
         auto* list = pack.begin(pipeline.pack.Get());
@@ -157,6 +164,11 @@ struct Engine {
             list->SetDescriptorHeaps(1, heaps);
             list->SetComputeRootSignature(pipeline.root.Get());
             for (UINT i = 0; i < config.eyes; ++i) pipeline.record_pack(list, p, i, current, eyes[i].flow);
+            if (depth.image) {
+                Parameters projection = p;
+                projection.set_motion(*guide, depth);
+                pipeline.record_depth(list, projection, current, config.count);
+            }
         }
         pack.submit(queue.Get());
         mark();
@@ -172,10 +184,11 @@ struct Engine {
         for (auto& eye : eyes) eye.flow.execute(fence.Get(), signal);
         for (auto& eye : eyes) eye.flow.order_draw(queue.Get());
         out.stage = 33;
-        synthesize(guide, 0, split ? 1u : config.count);
+        synthesize(guide, depth, 0, split ? 1u : config.count);
         if (split) {
             phaseSeq = f.seq;
             phaseGuide = guide ? *guide : LarpOfaGuide{};
+            phaseDepth = depth;
             phased = true;
         }
         for (UINT k = 0; k < config.count; ++k) {
@@ -184,16 +197,18 @@ struct Engine {
         history.commit(f.seq);
         out.count = config.count;
         out.hr = S_OK;
-        out.stage = guided && !guide ? 6 : 1;
+        out.stage = depth.image ? 7 : (guided && !guide ? 6 : 1);
     }
 
-    void synthesize(const LarpOfaGuide* guide, UINT first, UINT end) {
+    void synthesize(const LarpOfaGuide* guide, DepthGuide depth, UINT first, UINT end) {
         ID3D12DescriptorHeap* heaps[] = {pipeline.descriptors.Get()};
         auto* render = draw.begin(guide ? pipeline.hybrid.Get() : pipeline.draw.Get());
         Parameters synthesis = p;
         if (guide) {
-            synthesis.set_motion(*guide);
+            synthesis.set_motion(*guide, depth);
             transition(render, guide->motion, Sampled, Pixel);
+            // Only transition the sampled depth plane. Stencil is never read.
+            if (depth.image) transition(render, depth.image, Sampled, Pixel, 0);
         }
         render->SetDescriptorHeaps(1, heaps);
         render->SetGraphicsRootSignature(pipeline.root.Get());
@@ -205,13 +220,15 @@ struct Engine {
         for (UINT i = 0; i < config.eyes; ++i) {
             pipeline.record_draw(render, synthesis, i, current, eyes[i].flow, eyes[i].outputs, config, first, end);
         }
+        if (depth.image) transition(render, depth.image, Pixel, Sampled, 0);
         if (guide) transition(render, guide->motion, Pixel, Sampled);
         draw.submit(queue.Get());
         mark();
     }
 
-    HRESULT draw_phase(uint64_t seq, UINT slot, ID3D12Resource* motion) {
+    HRESULT draw_phase(uint64_t seq, UINT slot, ID3D12Resource* motion, ID3D12Resource* depth) {
         if (!phased || seq != phaseSeq || slot == 0 || slot >= config.count ||
+            (phaseDepth.image && phaseDepth.image != depth) ||
             (phaseGuide.motion && phaseGuide.motion != motion)) return E_INVALIDARG;
         check(device->GetDeviceRemovedReason());
         const auto done = fence->GetCompletedValue();
@@ -219,7 +236,7 @@ struct Engine {
         if (done < signal) return HRESULT_FROM_WIN32(ERROR_BUSY);
         // Keep the full plan for the fraction and RTV index. The endpoint
         // images and optical flow remain unchanged until the next begin.
-        synthesize(phaseGuide.motion ? &phaseGuide : nullptr, slot, slot + 1);
+        synthesize(phaseGuide.motion ? &phaseGuide : nullptr, phaseDepth, slot, slot + 1);
         return S_OK;
     }
 
@@ -296,7 +313,8 @@ static bool launch(Handle& owner, bool startup) noexcept {
 }
 
 static int32_t submit(Layout layout, void** handle, const LarpOfaFrame* input, LarpOfaResult* out,
-                      bool guided = false, const LarpOfaGuide* guide = nullptr, bool split = false) {
+                      bool guided = false, const LarpOfaGuide* guide = nullptr, bool split = false,
+                      DepthGuide depth = {}) {
     if (!out || out->size != sizeof(*out)) return -1;
     *out = {sizeof(*out), 0, E_INVALIDARG, 10};
     try {
@@ -327,7 +345,7 @@ static int32_t submit(Layout layout, void** handle, const LarpOfaFrame* input, L
             out->hr = S_FALSE;
             return 0;
         }
-        (*current)->generate(*input, *out, guide, split);
+        (*current)->generate(*input, *out, guide, split, depth);
         if (out->stage == 4) return 0;
         return FAILED(out->hr) ? -1 : out->count ? 1 : 0;
     } catch (HRESULT hr) { out->hr = hr; }
@@ -358,10 +376,27 @@ extern "C" int32_t __cdecl ofxr_ofa_begin_hybrid_eye_v1(
 
 extern "C" int32_t __cdecl ofxr_ofa_draw_hybrid_phase_v1(
     void* handle, uint64_t seq, uint32_t slot, ID3D12Resource* motion) {
+    return ofxr_ofa_draw_hybrid_phase_v2(handle, seq, slot, motion, nullptr);
+}
+
+extern "C" int32_t __cdecl ofxr_ofa_submit_hybrid_eye_v2(
+    void** handle, const LarpOfaFrame* input, const LarpOfaGuide* guide, ID3D12Resource* depth,
+    uint32_t inverted, LarpOfaResult* out) {
+    return larp_ofa::submit(larp_ofa::Layout::Single, handle, input, out, true, guide, false, {depth, inverted});
+}
+
+extern "C" int32_t __cdecl ofxr_ofa_begin_hybrid_eye_v2(
+    void** handle, const LarpOfaFrame* input, const LarpOfaGuide* guide, ID3D12Resource* depth,
+    uint32_t inverted, LarpOfaResult* out) {
+    return larp_ofa::submit(larp_ofa::Layout::Single, handle, input, out, true, guide, true, {depth, inverted});
+}
+
+extern "C" int32_t __cdecl ofxr_ofa_draw_hybrid_phase_v2(
+    void* handle, uint64_t seq, uint32_t slot, ID3D12Resource* motion, ID3D12Resource* depth) {
     try {
         auto* current = static_cast<larp_ofa::Handle*>(handle);
         if (!current || !*current) return E_INVALIDARG;
-        return (*current)->draw_phase(seq, slot, motion);
+        return (*current)->draw_phase(seq, slot, motion, depth);
     } catch (HRESULT hr) { return hr; }
     catch (...) { return E_FAIL; }
 }

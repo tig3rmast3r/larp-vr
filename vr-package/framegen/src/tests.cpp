@@ -1,6 +1,7 @@
 #include "plan.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 using namespace larp_ofa;
 #define REQUIRE(condition) do { if (!(condition)) { \
@@ -186,11 +187,61 @@ static void hybrid_guides() {
     LarpOfaResult result{sizeof(result)};
     REQUIRE(ofxr_ofa_begin_hybrid_eye_v1(&handle, nullptr, nullptr, &result) < 0);
     REQUIRE(ofxr_ofa_draw_hybrid_phase_v1(nullptr, 1, 1, nullptr) == E_INVALIDARG);
+    REQUIRE(ofxr_ofa_begin_hybrid_eye_v2(&handle, nullptr, &g, nullptr, 1, &result) < 0);
+    REQUIRE(ofxr_ofa_draw_hybrid_phase_v2(nullptr, 1, 1, nullptr, nullptr) == E_INVALIDARG);
     REQUIRE(ofxr_ofa_submit_hybrid_eye_v1(&handle, nullptr, nullptr, &result) < 0);
     REQUIRE(!handle && !result.count && result.stage == 10);
 }
 
+static void depth_guides() {
+    LarpOfaGuide g{sizeof(g), 1520, 1296};
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = 1536;
+    d.Height = 1296;
+    d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
+    d.Format = DXGI_FORMAT_R32_TYPELESS;
+    REQUIRE(supports_depth(d, g));
+    d.Format = DXGI_FORMAT_R32_FLOAT;
+    REQUIRE(supports_depth(d, g));
+    REQUIRE(depth_view_format(DXGI_FORMAT_R32_TYPELESS) == DXGI_FORMAT_R32_FLOAT);
+    REQUIRE(depth_view_format(DXGI_FORMAT_R32_FLOAT) == DXGI_FORMAT_R32_FLOAT);
+    d.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    REQUIRE(supports_depth(d, g));
+    REQUIRE(depth_view_format(d.Format) == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
+    d.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    REQUIRE(!supports_depth(d, g));
+    d.Flags = D3D12_RESOURCE_FLAG_NONE;
+    for (auto fmt : { DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                       DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R16G16_FLOAT }) {
+        d.Format = fmt;
+        REQUIRE(!supports_depth(d, g));
+    }
+    d.Format = DXGI_FORMAT_R32_FLOAT;
+    auto bad = d; bad.Height--;
+    REQUIRE(!supports_depth(bad, g));
+    bad = d; bad.Width = g.width - 1;
+    REQUIRE(!supports_depth(bad, g));
+    bad = d; bad.SampleDesc.Count = 2;
+    REQUIRE(!supports_depth(bad, g));
+    bad = d; bad.MipLevels = 2;
+    REQUIRE(!supports_depth(bad, g));
+    bad = d; bad.DepthOrArraySize = 2;
+    REQUIRE(!supports_depth(bad, g));
+    bad = d; bad.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    REQUIRE(!supports_depth(bad, g));
+
+    DepthGuide depth{nullptr, 1};
+    REQUIRE(depth.flags() == 0u);
+    depth.image = reinterpret_cast<ID3D12Resource*>(&d);
+    REQUIRE(depth.flags() == 0x80008000u);
+    depth.inverted = 0;
+    REQUIRE(depth.flags() == 0x8000u);
+}
+
 int main() {
+    depth_guides();
     hybrid_guides();
     settings();
     layouts();

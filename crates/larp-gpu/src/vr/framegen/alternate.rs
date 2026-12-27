@@ -7,7 +7,7 @@ use super::{API, DepthSnapshot, Frame, Guide, OFA_ID, Receipt, STATE, load, vr_l
 use crate::vr::{XrQuaternionf, elapsed_ms, q_nlerp};
 use std::ffi::c_void;
 use std::sync::atomic::Ordering::Relaxed;
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12GraphicsCommandList, ID3D12Device, ID3D12Resource};
 use windows::core::Interface;
 
 #[derive(Clone, Copy)]
@@ -107,6 +107,8 @@ struct Eye {
     seq: u64,
     pose: Option<XrQuaternionf>,
     endpoint: Option<Endpoint>,
+    depth_reported: bool,
+    dlss: crate::dlssfg::native::AlternateEye,
 }
 
 impl Drop for Eye {
@@ -121,6 +123,38 @@ impl Drop for Eye {
 }
 
 impl Eye {
+    fn advance_dlss(
+        &mut self,
+        list: Option<&ID3D12GraphicsCommandList>,
+        src: &ID3D12Resource,
+        pose: XrQuaternionf,
+        multiplier: u32,
+        motion: Option<&DepthSnapshot>,
+        eye: usize,
+    ) -> Result<Option<(Vec<Sample>, bool)>, String> {
+        let previous = self.pose.replace(pose);
+        let endpoint = self.endpoint;
+        self.endpoint = motion.and_then(Endpoint::of);
+        let Some(d) = motion.filter(|d| !d.vectors_jittered && !d.reset
+            && d.motion_stamp.and_then(|s| s.middle).is_some()
+            && d.jitter.iter().all(|j| j.is_finite() && j.abs() <= 1.0)) else {
+            self.dlss.interrupt();
+            return Ok(None);
+        };
+        if previous.is_none() || !accepts_guide(d, endpoint) {
+            self.dlss.interrupt();
+        }
+        let images = self.dlss.record(list.ok_or("missing NGX command list")?,
+            src, d, multiplier - 1, eye)?;
+        if images.is_empty() {
+            return Ok(None);
+        }
+        let prev = previous.ok_or("NGX generated during reset")?;
+        Ok(Some((images.into_iter().enumerate().map(|(k, image)|
+            (image, q_nlerp(prev, pose, (k + 1) as f32 / multiplier as f32))
+        ).collect(), true)))
+    }
+
     fn draw_phase(&self, phase: usize, snapshot: Option<&DepthSnapshot>) -> Result<(), String> {
         let api = API.get_or_init(load).as_ref().map_err(Clone::clone)?;
         let draw = api.phased.ok_or("missing phased Hybrid ABI")?.1;
@@ -128,7 +162,15 @@ impl Eye {
             .map_or(std::ptr::null_mut(), |m| m.as_raw());
         // SAFETY: same display thread, handle and serial as advance(). The
         // selected pair retains its motion Arc through the display fence.
-        let hr = unsafe { draw(self.handle, self.seq, phase as u32, motion) };
+        let hr = unsafe {
+            if let Some((_, draw2)) = api.depth_phased {
+                let depth = snapshot.and_then(|s| s.depth.as_deref())
+                    .map_or(std::ptr::null_mut(), |d| d.as_raw());
+                draw2(self.handle, self.seq, phase as u32, motion, depth)
+            } else {
+                draw(self.handle, self.seq, phase as u32, motion)
+            }
+        };
         if hr != 0 {
             return Err(format!("Hybrid phase {} hr={hr:#x}", phase + 1));
         }
@@ -182,8 +224,22 @@ impl Eye {
         } else {
             api.hybrid.filter(|_| hybrid)
         };
+        // The depth and vector leases must come from the same validated eye.
+        // On a missing guide keep advancing the existing optical history.
+        let depth_submit = if phased {
+            api.depth_phased.map(|p| p.0)
+        } else {
+            api.depth_batch.filter(|_| hybrid)
+        };
         let rc = unsafe {
-            if let Some(submit_hybrid) = guided_submit {
+            if let Some(submit2) = depth_submit {
+                let snapshot = motion.filter(|_| guide.is_some());
+                let depth = snapshot.and_then(|s| s.depth.as_deref())
+                    .map_or(std::ptr::null_mut(), |d| d.as_raw());
+                let inverted = u32::from(snapshot.is_some_and(|s| s.depth_inverted));
+                let ptr = guide.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+                submit2(&mut self.handle, &frame, ptr, depth, inverted, &mut result)
+            } else if let Some(submit_hybrid) = guided_submit {
                 let ptr = guide.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
                 submit_hybrid(&mut self.handle, &frame, ptr, &mut result)
             } else {
@@ -211,7 +267,14 @@ impl Eye {
                 .ok_or("missing eye texture")?;
             samples.push((tex, q_nlerp(prev, pose, (k + 1) as f32 / multiplier as f32)));
         }
-        Ok(Some((samples, guided_submit.is_some() && guide.is_some() && result.stage == 1)))
+        let depth_used = result.stage == 7 && depth_submit.is_some();
+        if depth_used && !self.depth_reported {
+            self.depth_reported = true;
+            vr_log(if phased { "vr: Hybrid depth active (phased)" }
+                   else { "vr: Hybrid depth active (batch)" });
+        }
+        let guided = guide.is_some() && (depth_used || (guided_submit.is_some() && result.stage == 1));
+        Ok(Some((samples, guided)))
     }
 }
 
@@ -225,20 +288,22 @@ pub(in crate::vr) struct Pipeline {
     counts: [u64; 5],
     guided: u64,
     caught_up: u64,
+    missing: u32,
 }
 
 impl Pipeline {
     pub(in crate::vr) fn new(output: u32, quality: u32, hybrid: bool) -> Self {
         STATE.store(0, Relaxed);
         vr_log(&format!(
-            "vr: Alternate AER / {} {quality}% {output}x FPS, {}x per eye",
-            if hybrid { "Hybrid (SR + OFA Medium)" } else { "OFA Medium" },
+            "vr: Alternate AER / {} {}x per eye",
+            if hybrid { format!("Hybrid {quality}%") } else { "DLSS FG".to_owned() },
             output * 2
         ));
         Self {
             settings: (output, quality, hybrid),
             guided: 0,
             caught_up: 0,
+            missing: 0,
             last: None,
             retained: None,
             mixed: None,
@@ -268,6 +333,7 @@ impl Pipeline {
         for eye in &mut self.eyes {
             eye.pose = None;
             eye.endpoint = None;
+            eye.dlss.interrupt();
         }
         if !self.broken {
             STATE.store(0, Relaxed);
@@ -280,10 +346,10 @@ impl Pipeline {
     pub(in crate::vr) fn report(&self) {
         vr_log(&format!(
             "vr: Alternate AER {}x [fresh,mixed,extra,warmup,resets]={:?}",
-            self.settings.0, self.counts
+            self.settings.0 * 2, self.counts
         ));
         if self.settings.0 == 2 {
-            vr_log(&format!("vr: Alternate AER 2x catch-ups={}", self.caught_up));
+            vr_log(&format!("vr: Alternate AER 4x catch-ups={}", self.caught_up));
         }
         if self.settings.2 {
             vr_log(&format!("vr: Alternate Hybrid same-eye={} OFA fallback={}",
@@ -295,6 +361,7 @@ impl Pipeline {
         &mut self,
         device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
+        list: Option<&ID3D12GraphicsCommandList>,
         input: Input,
         colors: [&ID3D12Resource; 2],
         motion: Option<&DepthSnapshot>,
@@ -326,12 +393,25 @@ impl Pipeline {
         self.mixed = None;
         let held_q3 = self.retained.take();
         self.counts[0] += 1;
-        let (mut samples, guided) =
-            match self.eyes[f].advance(device, queue, colors[f], input.poses[f], (self.settings.0 * 2, self.settings.1, self.settings.2), motion, false) {
+        let result = if self.settings.2 {
+            self.eyes[f].advance(device, queue, colors[f], input.poses[f],
+                (self.settings.0 * 2, self.settings.1, true), motion, false)
+        } else {
+            self.eyes[f].advance_dlss(list, colors[f], input.poses[f], self.settings.0 * 2, motion, f)
+        };
+        let (mut samples, guided) = match result {
                 Ok(Some(s)) => s,
                 Ok(None) => {
                     self.counts[3] += 1;
-                    STATE.store(0, Relaxed);
+                    self.missing = self.missing.saturating_add(1);
+                    if !self.settings.2 && self.missing >= 8 {
+                        if self.missing == 8 {
+                            vr_log("vr: Alternate DLSS FG waiting for consecutive camera, depth and motion, releasing cap");
+                        }
+                        STATE.store(4, Relaxed);
+                    } else {
+                        STATE.store(0, Relaxed);
+                    }
                     return None;
                 }
                 Err(reason) => {
@@ -344,6 +424,7 @@ impl Pipeline {
                     return None;
                 }
             };
+        self.missing = 0;
         // For L0,R1,L2: L(0.5) + retained R(0.5), then L(1) + real R1.
         // L(1.5) is held for R3. Reverse logical roles on the next present.
         let double = self.settings.0 == 2;
@@ -360,7 +441,7 @@ impl Pipeline {
         self.counts[1] += 1;
         if guided {
             self.guided += 1;
-            if self.guided == 1 {
+            if self.settings.2 && self.guided == 1 {
                 vr_log("vr: Alternate Hybrid active with corrected same-eye SR motion");
             }
         }

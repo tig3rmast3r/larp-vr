@@ -933,6 +933,7 @@ fn lock_label() -> &'static str {
         if screen_view() {
             return if fps_lock_period().is_some() { "1/2" } else { "off" };
         }
+        if framegen::unavailable() { return "off"; }
         if native_stereo() {return match native_rate(){1=>"2/1",2=>"1/1",3=>"2/3",_=>"1/2"};}
         if framegen::alternate_output() == 1 { return "1/1"; }
     }
@@ -1294,8 +1295,10 @@ pub fn save_settings() {
          framegen_multiplier = {}\n\
          ofa_resolution = {}\n\
          alternate_output = {}\n\
-         alternate_hybrid = {}\n\
+         alternate_hybrid = 1\n\
+         alternate_dlss = {}\n\
          native_rate = {}\n\
+         native_dlss = {}\n\
          alternate_resolution = {}\n\
          ofxr_mode = {}\n\
          swap_aer_eyes = {}\n\
@@ -1367,8 +1370,9 @@ pub fn save_settings() {
         framegen::multiplier(),
         framegen::ofa_resolution(),
         aer_output,
-        u8::from(aer_hybrid),
+        u8::from(!aer_hybrid),
         native_rate(),
+        u8::from(native_dlss()),
         framegen::alternate_resolution(),
         OFXR_MODE.load(Ordering::Relaxed),
         u8::from(aer_swap_eyes()),
@@ -1447,7 +1451,7 @@ fn load_saved_settings() {
     let mut backend = framegen::backend();
     let mut resolution = framegen::ofa_resolution();
     let mut alternate_output = 1;
-    let mut alternate_hybrid = false;
+    let mut alternate_dlss = false;
     let mut alternate_resolution = 50;
     let mut multiplier = None;
     for raw in text.lines() {
@@ -1469,6 +1473,10 @@ fn load_saved_settings() {
                 else { set_stereo_mode(n); }
                 loaded += 1;
             },
+            "native_dlss" => if let Ok(n @ 0..=1) = val.parse::<u32>() {
+                NATIVE_DLSS.store(n==1, Ordering::Relaxed);
+                loaded += 1;
+            },
             "native_rate" => if let Ok(n @ 1..=4) = val.parse::<u32>() {
                 NATIVE_RATE.store(n, Ordering::Relaxed);
                 loaded += 1;
@@ -1477,7 +1485,9 @@ fn load_saved_settings() {
             "framegen_multiplier" => if let Ok(n) = val.parse() { multiplier = Some(n); loaded += 1; },
             "ofa_resolution" => if let Ok(n) = val.parse() { resolution = n; loaded += 1; },
             "alternate_output" => if let Ok(n) = val.parse() { alternate_output = n; loaded += 1; },
-            "alternate_hybrid" => { alternate_hybrid = val == "1"; loaded += 1; }
+            // Older profiles used false for pure OFA. Migrate those to Hybrid.
+            "alternate_hybrid" => { loaded += 1; }
+            "alternate_dlss" => { alternate_dlss = val == "1"; loaded += 1; }
             "alternate_resolution" => if let Ok(n) = val.parse() { alternate_resolution = n; loaded += 1; },
             "reconstruction_framework" => {
                 set_reconstruction_framework(val.parse::<u32>().unwrap_or_default());
@@ -1584,7 +1594,7 @@ fn load_saved_settings() {
     }
     // Parse in either order. Legacy profiles still derive DLSS 2x/3x from fps_lock.
     let (backend, resolution) = framegen::profile(backend, resolution);
-    framegen::set_alternate_mode(alternate_output, alternate_hybrid);
+    framegen::set_alternate_mode(alternate_output, !alternate_dlss);
     framegen::set_alternate_resolution(alternate_resolution);
     framegen::set_ofa_resolution(resolution);
     framegen::set_backend(backend);
@@ -1957,6 +1967,12 @@ pub use dual::{available as dual_pass_available,install as install_dual_pass,rec
 const DUAL_PASS:u32=10;
 static NATIVE_RATE:AtomicU32=AtomicU32::new(1);
 pub fn native_rate()->u32{NATIVE_RATE.load(Ordering::Acquire)}
+static NATIVE_DLSS:AtomicBool=AtomicBool::new(false);
+pub fn native_dlss()->bool { NATIVE_DLSS.load(Ordering::Acquire) && native_rate()>1 }
+pub fn set_native_output(n:u32, dlss:bool) {
+    NATIVE_DLSS.store(dlss && n>1,Ordering::Release);
+    set_native_rate(n);
+}
 pub fn native_stereo() -> bool { stereo_mode() == DUAL_PASS && !screen_view() }
 pub fn finish_dual_pass_setup() {
     if stereo_mode() == DUAL_PASS && !dual_pass_available() {
@@ -2756,7 +2772,7 @@ pub(crate) fn lease_vr_copy(
         DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DXGI_FORMAT_R32G8X24_TYPELESS,
         // Queued guides can cross an F10 switch. Both paths accept the typed
         // SRV format and CopyResource preserves the original motion samples.
-        other if motion && matches!(stereo_mode(), 2 | AFW_FG_STEREO) =>
+        other if motion && (matches!(stereo_mode(), 2 | AFW_FG_STEREO) || (native_stereo() && native_dlss())) =>
             stereo::motion_format(other).unwrap_or(other),
         other => other,
     };
@@ -3378,13 +3394,14 @@ fn submit_frame_inner(
     let candidate = if flat_submit { None } else { latest_depth() };
     let dseq = candidate.as_ref().map_or(0, |d| d.seq);
     let depth_fresh = !flat_submit && LAST_AER_DEPTH_SEQ.swap(dseq, Ordering::AcqRel) != dseq;
-    let metadata = candidate.as_ref().filter(|d| native && depth_fresh && d.depth.is_none()
+    let metadata = candidate.as_ref().filter(|d| native && depth_fresh
+        && (d.depth.is_none() || native_stereo() || d.motion_stamp.is_some())
         && d.near.is_finite() && d.near > 0.0 && d.far > d.near)
         .map(|d| (d.near, d.fov_rad, d.reset));
-    // Alternate uses an optional SR motion lease, never a depth texture.
+    // Alternate Hybrid can lease both same-eye SR motion and depth.
     // Its stamp remains valid for optical fallback even when the copy failed.
     let depth = if native {
-        candidate.filter(|_| metadata.is_some() && framegen::alternate_hybrid()).map(|mut d| {
+        candidate.filter(|_| metadata.is_some() && (!native_stereo() || native_rate() > 1)).map(|mut d| {
             // A reset can also be requested after recording (e.g. recenter).
             if d.reset { d.motion = None; }
             d
@@ -4449,10 +4466,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         let selected = fg_request.filter(|_| projection == AFW_FG_STEREO);
         // An explicitly requested XeSS swap chain already owns presentation.
         let ofxr_aer = matches!(projection,ALTERNATE_AER|DUAL_PASS) && !crate::xefg::presents();
-        let native_settings = (ofxr_aer && native_stereo()).then(||(native_rate().max(1),framegen::alternate_resolution()));
+        let native_settings = (ofxr_aer && native_stereo()).then(||(native_rate().max(1),if native_dlss(){0}else{framegen::alternate_resolution()}));
         let alternate_settings = (ofxr_aer && native_settings.is_none()).then(|| {
             let (output, guided) = framegen::alternate_mode();
-            (output, framegen::alternate_resolution(), guided)
+            (output, if guided { framegen::alternate_resolution() } else { 0 }, guided)
         });
         let post_selected = ofxr_aer || matches!(projection, AFW_FG_STEREO | HYBRID_FG);
         let native_changed = paired.as_ref().map(|x|x.settings) != native_settings;
@@ -4647,9 +4664,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     mailbox.active_aer_slots[1].store(fr.slot as u32, Ordering::Release);
                     let stale_eye: u32 = if fl.fence_val < fr.fence_val { 0 } else { 1 };
                     let (stale, fresh) = if stale_eye == 0 { (fl, fr) } else { (fr, fl) };
-                    // Alternate Hybrid consumes only the fresh eye's corrected SR motion.
+                    // Both Alternate providers consume only the fresh eye's corrected SR motion.
                     // Keep it independent of the AFW, depth ASW and Kestrel flags.
-                    if alternate_settings.is_some_and(|(_, _, guided)| guided) && alternate_pass.is_some() {
+                    if alternate_settings.is_some() && alternate_pass.is_some() {
                         alternate_guide = fresh.depth.clone().map(|mut guide| {
                             if !framegen::alternate::matches_middle(&guide, stale.depth.as_ref()) {
                                 guide.motion = None;
@@ -5347,7 +5364,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     alternate_poses = Some(poses);
                     let timing = (frame.predicted_display_time, DISPLAY_PERIOD_NS.load(Ordering::Relaxed),
                         pose_ms_l.max(pose_ms_r));
-                    generated = fg.display(&device, &vr_queue, input, [left, r], &native_guides, timing)
+                    generated = fg.display(&device, &vr_queue, Some(&list), input, [left, r], &native_guides, timing)
                         .map(|(pair, t)| {
                             alternate_poses = Some(pair.poses);
                             midpoint = true;
@@ -5368,7 +5385,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     // Lease the pool slot through the display fence even when a later
                     // stereo command fails after the provider has queued its work.
                     gpu_inputs.extend(alternate_guide.iter().cloned());
-                    generated = fg.display(&device, &vr_queue, input, [left, r], alternate_guide.as_ref()).map(|pair| {
+                    generated = fg.display(&device, &vr_queue, Some(&list), input, [left, r], alternate_guide.as_ref()).map(|pair| {
                         alternate_poses = Some(pair.poses);
                         midpoint = pair.extra;
                         pair.images

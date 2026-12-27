@@ -463,8 +463,9 @@ fn alternate_ofa_gpu() {
     };
     let mut tick = 0;
     let mv = std::sync::Arc::new(test_texture(device, DXGI_FORMAT_R16G16_FLOAT, 960, 540));
+    let depth = std::sync::Arc::new(test_texture(device, DXGI_FORMAT_R32G8X24_TYPELESS, 960, 540));
     for quality in [25, 50] {
-        for (output, hybrid) in [(1, false), (2, false), (1, true), (2, true)] {
+        for (output, hybrid) in [(1, true), (2, true)] {
             let mut fg = Pipeline::new(output, quality, hybrid);
             let mut serial = 0u64;
             let mut seen = [false; 2];
@@ -494,14 +495,15 @@ fn alternate_ofa_gpu() {
                 poses[fresh] = pose(n);
                 let motion = hybrid.then(|| super::DepthSnapshot {
                     motion_stamp: Some(super::MotionStamp { recording: serial + 30, middle: Some((fresh ^ 1) as u8) }),
-                    reset: false, depth: None, motion: Some(mv.clone()), motion_scale: [960., 540.],
+                    reset: false, depth: (quality == 25).then(|| depth.clone()),
+                    motion: Some(mv.clone()), motion_scale: [960., 540.],
                     jitter: [-0.25, 0.25], vectors_jittered: false, render: [960, 540],
                     near: f32::from_bits((0.05f32.to_bits() & !127) | fresh as u32),
                     far: 10000., fov_rad: 1.2, depth_inverted: true, game_pitch_rad: None, cam_mtx: None,
                     seq: serial,
                 });
                 let mut display = || {
-                    let result = fg.display(device, &queue, Input {
+                    let result = fg.display(device, &queue, None, Input {
                         serial, fresh, fov: 80_f32.to_radians(), baseline: 0.068,
                         space: 0, poses, reset: false, catch_up,
                     }, eyes, motion.as_ref());
@@ -551,6 +553,76 @@ fn alternate_ofa_gpu() {
             println!("Alternate {quality}% {output}x hybrid={hybrid} verified eyes, phases, repeats, pacing and gap recovery");
         }
     }
+}
+
+#[test]
+#[ignore = "requires NVIDIA DLSS-G, D3D12/ and dlss/. Run in isolation"]
+fn alternate_dlss_gpu() {
+    use super::{XrQuaternionf, framegen::alternate::{Input, Pipeline}};
+    use std::sync::Arc;
+    use windows::core::Interface;
+    let rate = if std::env::var_os("LARP_TEST_ALTERNATE_4X").is_some() { 2 } else { 1 };
+    if rate == 2 {
+        crate::streamline::load_mfg_unlocker();
+    }
+    let (device, queue, fence) = test_queue();
+    println!("{}", crate::dlss::prepare().unwrap());
+    let tex = |fmt| Arc::new(test_texture(device, fmt, 960, 540));
+    let mv = [tex(DXGI_FORMAT_R16G16_FLOAT), tex(DXGI_FORMAT_R16G16_FLOAT)];
+    let z = [tex(DXGI_FORMAT_R32G8X24_TYPELESS), tex(DXGI_FORMAT_R32G8X24_TYPELESS)];
+    let colors: [_; 4] = std::array::from_fn(|_| test_texture(device, DXGI_FORMAT_R8G8B8A8_UNORM, 1920, 1080));
+    let mut fg = Pipeline::new(rate, 0, false);
+    let mut seen = [false; 2];
+    let mut extras = 0;
+    for serial in 1..=16u64 {
+        // SAFETY: every submission is retired before dropping the allocator.
+        let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap() };
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap()
+        };
+        let fresh = (serial & 1) as usize;
+        let mut eyes = [&colors[(serial as usize - 1) % 4]; 2];
+        eyes[fresh] = &colors[serial as usize % 4];
+        let motion = DepthSnapshot {
+            motion_stamp: Some(super::MotionStamp { recording: serial + 30, middle: Some((fresh ^ 1) as u8) }),
+            reset: false, depth: Some(z[fresh].clone()),
+            motion: Some(mv[fresh].clone()), motion_scale: [1., 1.],
+            jitter: [-0.25, 0.25], vectors_jittered: false, render: [960, 540],
+            near: f32::from_bits((0.05f32.to_bits() & !127) | fresh as u32),
+            far: 10000., fov_rad: 1.2, depth_inverted: true, game_pitch_rad: None,
+            cam_mtx: Some([[1.,0.,0.,0.],[0.,1.,0.,0.],[0.,0.,1.,0.],[fresh as f32 * 0.064,0.,0.,1.]]),
+            seq: serial,
+        };
+        let state = Input {
+            serial, fresh, fov: 1.2, baseline: 0.064, space: 0,
+            poses: [XrQuaternionf::IDENTITY; 2], reset: false, catch_up: false,
+        };
+        let mut display = || fg.display(device, &queue, Some(&list), state, eyes, Some(&motion));
+        let out = display();
+        let mixed = display();
+        unsafe {
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        }
+        retire_test_pair(device, &queue, &fence, serial);
+        if serial <= 2 { assert!(out.is_none()); }
+        if let Some(first) = out {
+            if first.extra {
+                assert_eq!(rate, 2);
+                extras += 1;
+                assert_ne!(first.images[0], first.images[1]);
+            }
+            let pair = mixed.unwrap();
+            assert!(!pair.extra);
+            assert_eq!(pair.images[fresh ^ 1], *eyes[fresh ^ 1]);
+            assert!(!colors.contains(&pair.images[fresh]));
+            if first.extra { assert_ne!(pair.images[fresh], first.images[fresh]); }
+            seen[fresh] = true;
+        }
+    }
+    println!("DLSS FG {}x guided={} extras={extras}", rate * 2, fg.guided_frames());
+    assert_eq!(seen, [true; 2]);
+    assert_eq!(extras > 0, rate == 2);
 }
 
 #[cfg(test)]

@@ -244,6 +244,16 @@ pub(super) fn stamp(near: f32) -> Option<super::native_pair::Stamp> {
         space: rec.space,
     })
 }
+// Only use a camera from the replay slot that produced this guide.
+pub(crate) fn fg_camera(stamp: super::MotionStamp) -> Option<Matrix> {
+    let eye = stereo_hooks::dual_pass_active_pass()? as usize;
+    let rec = stereo_hooks::active_stereo_record()?;
+    if rec.space != super::local_epoch() || rec.game_frame_idx as u64 * 2 + eye as u64 != stamp.recording {
+        return None;
+    }
+    rec.cam_eye.get(eye).copied()
+}
+
 pub(crate) fn sr() -> Option<(usize, u32, super::MotionStamp)> {
     if !available() {
         return None;

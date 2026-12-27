@@ -2133,7 +2133,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let afw = (alternate && !crate::vr::native_stereo()) || crate::vr::active() && crate::vr::afw_enabled();
         let (eye, sr_vectors_hold, same_eye_guide) = if let Some((eye, _, stamp)) = dual {
-            (eye, None, Some(crate::dlssfg::AlternateGuide { stamp, cabin: None }))
+            (eye, None, Some(crate::dlssfg::AlternateGuide { stamp, cabin: None, camera: None }))
         } else if stereo_mvec_on && crate::vr::active() && (crate::vr::stereo_synced() || afw) {
             if let (Some(dres), Some(mvres)) = (depth_res.as_ref(), vectors_res.as_ref()) {
                 if let Some((cam_eye, fixed_mv, composed)) = stereo_mvec::fix(
@@ -4956,7 +4956,7 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
             } else {
                 None
             };
-            crate::dlssfg::AlternateGuide { stamp, cabin }
+            crate::dlssfg::AlternateGuide { stamp, cabin, camera: Some(cam.matrix) }
         });
         Some((eye, dst_mv, guide))
     }

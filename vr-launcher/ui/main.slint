@@ -514,9 +514,9 @@ export component MainWindow inherits Window {
                             subtitle: root.native-stereo
                                 ? "Both eyes render the same game update. Per-eye RT is on and deferred command lists are off."
                                 : root.alternate-aer
-                                ? (root.alternate-output-idx >= 2
-                                    ? "Hybrid combines game motion vectors with optical flow."
-                                    : "OFA interpolates the missing view between two renders of the same eye.")
+                                ? (root.alternate-output-idx < 2
+                                    ? "Hybrid combines same-eye motion, depth and optical flow."
+                                    : "DLSS Frame Generation uses separate motion, depth and history for each eye.")
                                 : root.stereo-mode == 8
                                     ? "Experimental. Requires DLSS, Cheeky (20-85%), VRS off and Foveal Render Scale off. Restart to apply nonlinear changes."
                                     : "AER + PureDark AFW + DLSS FG is recommended on NVIDIA RTX 40/50 GPUs.";
@@ -541,26 +541,26 @@ export component MainWindow inherits Window {
 
                         if root.alternate-aer : SettingRow {
                             title: "AER Output";
-                            subtitle: "1x fills the missing eye. 2x also inserts an intermediate stereo pair.";
+                            subtitle: "2x fills the missing eye. 4x also inserts a stereo pair. DLSS FG 4x requires MFG support.";
                             ComboBox {
                                 width: 310px;
-                                model: ["OFA 1x", "OFA 2x", "Hybrid 1x", "Hybrid 2x"];
+                                model: ["Hybrid 2x", "Hybrid 4x", "DLSS FG 2x", "DLSS FG 4x"];
                                 current-index <=> root.alternate-output-idx;
                             }
                         }
 
                         if root.native-stereo : SettingRow {
                             title: "Native Output";
-                            subtitle: "1x renders both eyes. Hybrid adds intermediate stereo pairs using motion vectors and optical flow.";
+                            subtitle: "1x renders both eyes. Hybrid and DLSS FG add stereo pairs. DLSS FG 3x and 4x require MFG support.";
                             ComboBox {
                                 width: 310px;
-                                model: ["Native 1x", "Hybrid 2x", "Hybrid 3x", "Hybrid 4x"];
+                                model: ["Native 1x", "Hybrid 2x", "Hybrid 3x", "Hybrid 4x", "DLSS FG 2x", "DLSS FG 3x", "DLSS FG 4x"];
                                 current-index <=> root.native-output-idx;
                             }
                         }
 
-                        if root.alternate-aer || (root.native-stereo && root.native-output-idx > 0) : SettingRow {
-                            title: "OFA Resolution";
+                        if (root.alternate-aer && root.alternate-output-idx < 2) || (root.native-stereo && root.native-output-idx > 0 && root.native-output-idx < 4) : SettingRow {
+                            title: "Hybrid Resolution";
                             subtitle: "Optical flow uses the Medium preset.";
                             ComboBox {
                                 width: 310px;

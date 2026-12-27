@@ -19,10 +19,10 @@ pub(super) mod alternate;
 
 // Output cadence and motion source form one selection in the launcher and F10.
 // Publish both together so the display worker sees one transition per click.
-static ALTERNATE_MODE: AtomicU32 = AtomicU32::new(1);
+static ALTERNATE_MODE: AtomicU32 = AtomicU32::new(1 | HYBRID_BIT);
 const HYBRID_BIT: u32 = 4;
 static ALTERNATE_RESOLUTION: AtomicU32 = AtomicU32::new(50);
-pub(super) fn alternate_mode() -> (u32, bool) {
+pub fn alternate_mode() -> (u32, bool) {
     let n = ALTERNATE_MODE.load(Relaxed);
     (n & 3, n & HYBRID_BIT != 0)
 }
@@ -51,7 +51,7 @@ static STATE: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn unavailable() -> bool {
     (super::alternate_selected() || super::pd_fg_selected() && backend() != 0)
-        && STATE.load(Relaxed) == 2
+        && matches!(STATE.load(Relaxed), 2 | 4)
 }
 
 pub fn backend() -> u32 {
@@ -121,14 +121,14 @@ pub(crate) fn status() -> Option<String> {
     if super::alternate_selected() {
         if super::screen_view() { return None; }
         let (output, hybrid) = (alternate_output(), alternate_hybrid());
-        let method = if hybrid { "Hybrid" } else { OFA_NAME };
+        let method = if hybrid { "Hybrid" } else { "DLSS FG" };
         let state = match STATE.load(Relaxed) {
-            1 => "active", 2 => "unavailable", 3 => "OFA fallback", _ => "waiting",
+            1 => "active", 2 => "unavailable", 3 => "OFA fallback", 4 => "missing guides, uncapped", _ => "waiting",
         };
         if super::native_stereo() {
-            return Some(if output == 1 { "Native Stereo 1x".into() } else { format!("Native Stereo / Hybrid {output}x ({state})") });
+            return Some(if output == 1 { "Native Stereo 1x".into() } else if super::native_dlss() { format!("Native Stereo / DLSS FG {output}x ({state})") } else { format!("Native Stereo / Hybrid {output}x ({state})") });
         }
-        return Some(format!("Alternate AER / {method} {output}x FPS ({state})"));
+        return Some(format!("Alternate AER / {method} {}x per eye ({state})", output * 2));
     }
     if !super::pd_fg_selected() {
         return None;
@@ -183,12 +183,18 @@ struct Guide {
 }
 const _: () = assert!(size_of::<Guide>() == 40);
 type SubmitHybrid = unsafe extern "C" fn(*mut *mut c_void, *const Frame, *const Guide, *mut Receipt) -> i32;
+type SubmitDepth = unsafe extern "C" fn(
+    *mut *mut c_void, *const Frame, *const Guide, *mut c_void, u32, *mut Receipt,
+) -> i32;
+type DrawDepth = unsafe extern "C" fn(*mut c_void, u64, u32, *mut c_void, *mut c_void) -> i32;
 type DrawPhase = unsafe extern "C" fn(*mut c_void, u64, u32, *mut c_void) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 struct Api {
     submit: Submit,
     eye: Option<Submit>,
     hybrid: Option<SubmitHybrid>,
+    depth_batch: Option<SubmitDepth>,
+    depth_phased: Option<(SubmitDepth, DrawDepth)>,
     phased: Option<(SubmitHybrid, DrawPhase)>,
     destroy: Destroy,
 }
@@ -223,7 +229,17 @@ fn load() -> Result<Api, String> {
         let hybrid = GetProcAddress(module, c"ofxr_ofa_submit_hybrid_eye_v1".as_ptr().cast());
         let begin = GetProcAddress(module, c"ofxr_ofa_begin_hybrid_eye_v1".as_ptr().cast());
         let draw = GetProcAddress(module, c"ofxr_ofa_draw_hybrid_phase_v1".as_ptr().cast());
+        let batch2 = GetProcAddress(module, c"ofxr_ofa_submit_hybrid_eye_v2".as_ptr().cast());
+        let begin2 = GetProcAddress(module, c"ofxr_ofa_begin_hybrid_eye_v2".as_ptr().cast());
+        let draw2 = GetProcAddress(module, c"ofxr_ofa_draw_hybrid_phase_v2".as_ptr().cast());
+        vr_log(&format!("vr: Hybrid depth API batch={} phased={}",
+            batch2.is_some(), begin2.is_some() && draw2.is_some()));
         Ok(Api {
+            depth_batch: batch2.map(|f| std::mem::transmute::<_, SubmitDepth>(f)),
+            depth_phased: begin2.zip(draw2).map(|(b, d)| (
+                std::mem::transmute::<_, SubmitDepth>(b),
+                std::mem::transmute::<_, DrawDepth>(d),
+            )),
             phased: begin.zip(draw).map(|(b, d)| (
                 std::mem::transmute::<_, SubmitHybrid>(b),
                 std::mem::transmute::<_, DrawPhase>(d),

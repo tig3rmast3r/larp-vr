@@ -98,6 +98,7 @@ use crate::object::This;
 const MOST_GENERATED: u32 = 3;
 
 pub(crate) mod afw;
+pub(crate) mod native;
 mod optical_pacing;
 
 /// The state our input copies are in between the lists that use them.
@@ -899,6 +900,34 @@ fn copy_alternate_motion(list: &HostList, d: &Dispatched) -> Option<Arc<ID3D12Re
     Some(copy)
 }
 
+// Borrow a same-dispatch depth copy only after obtaining usable same-eye
+// motion. This avoids ever feeding the raw, cross-eye AER vectors to Hybrid.
+fn copy_hybrid_depth(list: &HostList, d: &Dispatched) -> Option<Arc<ID3D12Resource>> {
+    use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, around, holds, record_textures};
+    let depth = crate::resource::host_copy(d.depth)?;
+    let host = crate::host::host()?;
+    let (mut read, mut restore) = (Vec::new(), Vec::new());
+    if depth.rest().is_none() {
+        guide_transitions(depth.shape(), |i| list.layout_of_now(&depth, i), |sub, layout| {
+            let [mut to, mut back] = around(&depth.texture, sub, layout, ACCESS_COPY_SOURCE);
+            if holds(layout, ACCESS_SHADER_RESOURCE) {
+                to.access[0] = ACCESS_SHADER_RESOURCE;
+                back.access[1] = ACCESS_SHADER_RESOURCE;
+            }
+            read.push(to);
+            restore.push(back);
+        })?;
+    }
+    list.uses(d.depth, &depth, ACCESS_COPY_SOURCE);
+    list.flush_pending_barriers();
+    record_textures(&list.list, &read);
+    let copy = crate::vr::record_vr_copy(&host.device, &list.list, &depth.texture, false);
+    record_textures(&list.list, &restore);
+    let copy = copy?;
+    list.hold(Box::new(copy.clone()));
+    Some(copy)
+}
+
 fn alternate_snapshot(
     d: &Dispatched,
     crop_only: bool,
@@ -926,6 +955,7 @@ fn alternate_snapshot(
 }
 
 pub(crate) struct AlternateGuide {
+    pub camera: Option<[[f32; 4]; 4]>,
     pub stamp: crate::vr::MotionStamp,
     pub cabin: Option<Arc<ID3D12Resource>>,
 }
@@ -934,7 +964,15 @@ pub(crate) fn dispatched_with_crop(
     list: &HostList, title_list: This, d: &Dispatched, crop_only: bool,
     alternate_flat: bool, same_eye_guide: Option<AlternateGuide>,
 ) {
-    let vr_needs_depth = crate::vr::active() && crate::vr::needs_depth_copy();
+    let native_fg = !alternate_flat && crate::vr::active() && crate::vr::native_stereo() && crate::vr::native_dlss();
+    let native_stamp = same_eye_guide.as_ref().map(|g|g.stamp).filter(|_|native_fg);
+    let vr_needs_depth = native_fg || (crate::vr::active() && crate::vr::needs_depth_copy());
+    // A copy shortage is a break in FG history, never a lost real eye.
+    let missing = || native_fg.then(|| {
+        let mut meta = alternate_snapshot(d, crop_only, false, || None);
+        meta.motion_stamp = native_stamp;
+        meta
+    });
     // Preserve the eye and pose stamped on this exact render, even when
     // recording is deferred or no usable same-eye motion was available.
     if alternate_flat {
@@ -943,11 +981,19 @@ pub(crate) fn dispatched_with_crop(
         stage_vr_guide(title_list, None);
     } else if !vr_needs_depth && crate::vr::active() && crate::vr::alternate_selected() {
         let stamp = same_eye_guide.as_ref().map(|g| g.stamp);
-        let use_motion = stamp.and_then(|s| s.middle).is_some() && crate::vr::framegen::alternate_hybrid();
+        // Preserve the camera used for this very SR solve. Reading the live
+        // camera again in the display worker would mix eye or pose tags.
+        let camera = same_eye_guide.as_ref().and_then(|g| g.camera);
+        let use_motion = stamp.and_then(|s| s.middle).is_some()
+            && (!crate::vr::native_stereo() || crate::vr::native_rate() > 1);
         let mut snapshot = alternate_snapshot(d, crop_only, use_motion, || {
             same_eye_guide.and_then(|g| g.cabin).or_else(|| copy_alternate_motion(list, d))
         });
         snapshot.motion_stamp = stamp;
+        snapshot.cam_mtx = camera;
+        if snapshot.motion.is_some() {
+            snapshot.depth = copy_hybrid_depth(list, d);
+        }
         stage_vr_guide(title_list, Some(snapshot));
     }
     let epoch = capture_epoch();
@@ -957,7 +1003,7 @@ pub(crate) fn dispatched_with_crop(
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
         if vr_needs_depth {
-            stage_vr_guide(title_list, None);
+            stage_vr_guide(title_list, missing());
         }
         if let Some(epoch) = epoch {
             missed_upscale_for(epoch, Some(title_list));
@@ -983,7 +1029,7 @@ pub(crate) fn dispatched_with_crop(
         });
         if result.is_none() {
             if vr_needs_depth {
-                stage_vr_guide(title_list, None);
+                stage_vr_guide(title_list, missing());
             }
             if let Some(epoch) = epoch {
                 missed_upscale_for(epoch, Some(title_list));
@@ -1010,8 +1056,10 @@ pub(crate) fn dispatched_with_crop(
             // Raw AER vectors map current pixels to the previous (opposite) eye.
             let afw = crate::vr::afw_enabled();
             let pd = afw && crate::vr::pd_fg_selected();
-            let guide_reset = reset_vr_guides(d.reset, crop_only, pd);
-            let motion = if afw && !guide_reset && !d.vectors_at_output
+            let guide_reset = reset_vr_guides(d.reset, crop_only, pd || native_fg);
+            // In dual pass both resources are already in COPY_SOURCE here.
+            // Raw motion references the previous simulation tick of the same eye.
+            let motion = if (afw || native_stamp.is_some()) && !guide_reset && !d.vectors_at_output
                 && d.vectors_scale.iter().all(|s| s.is_finite())
                 && crate::vr::valid_afw_vectors(vectors, d.render)
             {
@@ -1033,7 +1081,7 @@ pub(crate) fn dispatched_with_crop(
             }
             let snapshot = crate::vr::DepthSnapshot {
                 reset: guide_reset,
-                motion, motion_stamp: None,
+                motion, motion_stamp: native_stamp,
                 jitter: d.jitter.map(|j| if j.is_finite() { j.clamp(-1.0, 1.0) } else { 0.0 }),
                 vectors_jittered: d.vectors_jittered,
                 motion_scale: d.vectors_scale.map(|s| if s == 0.0 { 1.0 } else { s }),
@@ -1044,7 +1092,7 @@ pub(crate) fn dispatched_with_crop(
                 fov_rad: d.fov,
                 depth_inverted: d.depth_inverted,
                 game_pitch_rad,
-                cam_mtx: cam.map(|c| c.matrix),
+                cam_mtx: if native_fg { native_stamp.and_then(crate::vr::dual::fg_camera) } else { cam.map(|c| c.matrix) },
                 seq: 0,
             };
             // Always stage depth guides in GPU submission order across ALL VR modes so
@@ -1052,7 +1100,7 @@ pub(crate) fn dispatched_with_crop(
             // depth buffer or stamped pose before Present (which causes 1-frame wobble).
             stage_vr_guide(title_list, Some(snapshot));
         } else {
-            stage_vr_guide(title_list, None);
+            stage_vr_guide(title_list, missing());
         }
     }
     let Some(epoch) = epoch else {
@@ -2230,6 +2278,7 @@ fn evaluate_ngx_dlss(
     index: u32,
     reset: bool,
     post_afw: bool,
+    native_pixels: bool,
 ) -> Result<(), String> {
     let Some(ngx) = crate::dlss::ngx() else {
         return Err("NGX not ready".to_owned());
@@ -2255,7 +2304,7 @@ fn evaluate_ngx_dlss(
     // eliminating Optical Flow foreground edge halos on generated frames!
     let vr_ofa = if post_afw {
         true // AFW vectors cross eyes. Use only same-eye optical flow for interpolation.
-    } else if inputs.per_eye_vectors && crate::vr::ofxr_mode() == 0 {
+    } else if inputs.per_eye_vectors && (native_pixels || crate::vr::ofxr_mode() == 0) {
         false
     } else {
         crate::vr::ofxr_use_optical_flow()
@@ -2285,12 +2334,20 @@ fn evaluate_ngx_dlss(
         map.set_f32(c"DLSSG.MvecScaleX", 0.0);
         map.set_f32(c"DLSSG.MvecScaleY", 0.0);
     } else {
-        // NGX DLSS-G expects normalized UV-space motion vector scale (matching Streamline's
-        // `constants.mvec_scale` below: upscaler pixel scale divided by motion-vector texture
-        // dimensions). Passing un-normalized `1.0` multiplied MVs by ~2560x in Synced Sequential!
-        let scale = |s: f32| if s == 0.0 { 1.0 } else { s };
-        map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]) / inputs.vectors_size[0].max(1) as f32);
-        map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]) / inputs.vectors_size[1].max(1) as f32);
+        // Native and Alternate supply same-eye render-pixel displacements to direct NGX.
+        // Preserve the SR conversion to pixels. A second division by the grid
+        // extent made even a fast pan indistinguishable from near-zero motion.
+        let mv_scale = if native_pixels {
+            inputs.vectors_scale
+        } else {
+            // Other producers retain their existing unit convention.
+            [0, 1].map(|i| {
+                let s = inputs.vectors_scale[i];
+                (if s == 0.0 { 1.0 } else { s }) / inputs.vectors_size[i].max(1) as f32
+            })
+        };
+        map.set_f32(c"DLSSG.MvecScaleX", mv_scale[0]);
+        map.set_f32(c"DLSSG.MvecScaleY", mv_scale[1]);
     }
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
@@ -2902,6 +2959,7 @@ pub(crate) fn present(
                             each,
                             k,
                             reset,
+                            false,
                             false,
                         ) {
                             failure = Some(err);

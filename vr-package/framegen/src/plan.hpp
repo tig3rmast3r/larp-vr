@@ -58,6 +58,36 @@ inline bool supports_guide(const D3D12_RESOURCE_DESC& d, const LarpOfaGuide& g) 
            d.SampleDesc.Count == 1 && !(d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
 }
 
+// Match the SRV to the resource's format family. D32S8 copies keep their
+// stencil plane, but only plane zero carries the floating-point depth.
+constexpr DXGI_FORMAT depth_view_format(DXGI_FORMAT resource) {
+    switch (resource) {
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT:
+        return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+        return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+inline bool supports_depth(const D3D12_RESOURCE_DESC& d, const LarpOfaGuide& g) {
+    return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+           depth_view_format(d.Format) != DXGI_FORMAT_UNKNOWN &&
+           d.Width >= g.width && d.Height >= g.height && d.DepthOrArraySize == 1 && d.MipLevels == 1 &&
+           d.SampleDesc.Count == 1 && d.SampleDesc.Quality == 0 &&
+           !(d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+}
+
+struct DepthGuide {
+    ID3D12Resource* image{};
+    uint32_t inverted{};
+
+    // Bits 15 and 31 of GameMotionPadding are free for D3D12's maximum 16K extent.
+    UINT flags() const { return image ? 0x8000u | (inverted << 31) : 0u; }
+};
+
 inline bool supported(const D3D12_RESOURCE_DESC& d) {
     return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
         d.Width && d.Width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&

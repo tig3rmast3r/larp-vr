@@ -21,7 +21,7 @@ inline void check_nv(NV_OF_STATUS status) {
 }
 
 inline Texture texture(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format,
-                       D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
+                       D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state, UINT slices = 1) {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     heap.CreationNodeMask = heap.VisibleNodeMask = 1;
@@ -29,7 +29,8 @@ inline Texture texture(ID3D12Device* device, UINT width, UINT height, DXGI_FORMA
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc.Width = width;
     desc.Height = height;
-    desc.DepthOrArraySize = desc.MipLevels = 1;
+    desc.DepthOrArraySize = static_cast<UINT16>(slices);
+    desc.MipLevels = 1;
     desc.Format = format;
     desc.SampleDesc.Count = 1;
     desc.Flags = flags;

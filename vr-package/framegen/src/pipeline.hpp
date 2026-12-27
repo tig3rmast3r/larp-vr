@@ -7,6 +7,8 @@
 #include "pack.h"
 #include "synthesize.h"
 #include "hybrid.h"
+#include "ClearSplat.h"
+#include "BuildSplat.h"
 
 namespace larp_ofa {
 constexpr auto Color = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -30,10 +32,10 @@ struct Parameters {
     Mapping previous[2];
     UINT slice, flags;
 
-    void set_motion(const LarpOfaGuide& g) {
+    void set_motion(const LarpOfaGuide& g, DepthGuide depth) {
         // The entire output belongs to this mono eye. Jitter only affects
         // where to sample the render grid. DLSS-SR already corrected motion.
-        padding = width | (height << 16);
+        padding = width | (height << 16) | depth.flags();
         motionRect[0] = -g.jitter[0];
         motionRect[1] = -g.jitter[1];
         motionRect[2] = float(g.width);
@@ -57,22 +59,28 @@ constexpr UINT ConstantCount = sizeof(Parameters) / sizeof(UINT);
 static_assert(ConstantCount == 62);
 
 inline void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
-                       D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+                       D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after,
+                       UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+    barrier.Transition = {resource, subresource, before, after};
     list->ResourceBarrier(1, &barrier);
 }
 
 // Two tables per eye cover the two orders of the history pair.
-// Hybrid adds t6 (SR motion) and typed null descriptors at t8,t10,t11.
-// Only t6 changes, after the last submission's fence has retired.
+// Hybrid adds t6 (SR motion), t8 (optional depth) and null t10/t11.
+// Only t6 and t8 change, after the last submission's fence has retired.
 struct Pipeline {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pack, draw, hybrid;
     ComPtr<ID3D12DescriptorHeap> descriptors, targets;
     UINT step{}, targetStep{};
-    static constexpr UINT TableSize = 9;
+    // 0..8: original descriptors. 9,10: depth SRVs. 11,12: matching UAVs.
+    static constexpr UINT TableSize = 13;
+    ComPtr<ID3D12PipelineState> clearSplat, buildSplat;
+    Texture coverage, graze;
+    UINT gridW{}, gridH{};
+
 
     void initialize(ID3D12Device* device, Plan config, bool guided) {
         D3D12_DESCRIPTOR_RANGE srvs[] = {
@@ -80,11 +88,13 @@ struct Pipeline {
             {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 6, 0, 5},
             {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 8, 0, 6},
             {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 10, 0, 7},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 9, 0, 9},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 14, 0, 10},
         };
         D3D12_DESCRIPTOR_RANGE uavs{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 1, 0, 0};
         D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        params[0].DescriptorTable = {guided ? 4u : 1u, srvs};
+        params[0].DescriptorTable = {guided ? 6u : 1u, srvs};
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {1, &uavs};
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -106,6 +116,14 @@ struct Pipeline {
         cs.pRootSignature = root.Get();
         cs.CS = {PackShader, sizeof(PackShader)};
         check(device->CreateComputePipelineState(&cs, IID_PPV_ARGS(&pack)));
+
+        if (guided) {
+            cs.CS = {ClearSplatShader, sizeof(ClearSplatShader)};
+            if (SUCCEEDED(device->CreateComputePipelineState(&cs, IID_PPV_ARGS(&clearSplat)))) {
+                cs.CS = {BuildSplatShader, sizeof(BuildSplatShader)};
+                if (FAILED(device->CreateComputePipelineState(&cs, IID_PPV_ARGS(&buildSplat)))) clearSplat.Reset();
+            }
+        }
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC ps{};
         ps.pRootSignature = root.Get();
@@ -180,12 +198,78 @@ struct Pipeline {
             raw.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
             device->CreateShaderResourceView(nullptr, &raw, dst);
             dst.ptr += step;
+            // Allocate all guided table slots, also for the legacy v1 path.
+            for (UINT n = 0; n < 2; ++n) {
+                device->CreateShaderResourceView(nullptr, &guide, dst);
+                dst.ptr += step;
+            }
+            dst.ptr += 2 * step; // u1/u2 are used only on depth-enabled submissions
         }
     }
 
-    // Hybrid is always mono. Both calls, including a null guide on a
-    // missed input, retire the previous descriptor before recording.
-    void bind_motion(ID3D12Device* device, UINT current, ID3D12Resource* motion) const {
+    // The mono context is serialized by the engine's display fence. One
+    // slice per intermediate, plus the old real endpoint, lasts all phases.
+    bool prepare_depth(ID3D12Device* device, const LarpOfaGuide& g, UINT count) {
+        if (!clearSplat || !buildSplat) return false;
+        if (gridW == g.width && gridH == g.height) return true;
+        constexpr auto flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        constexpr auto format = DXGI_FORMAT_R32_UINT;
+        try {
+            auto words = texture(device, g.width, g.height, format, flags, Pixel, count + 1);
+            auto edges = texture(device, g.width, g.height, format, flags, Pixel);
+            coverage = std::move(words);
+            graze = std::move(edges);
+        } catch (HRESULT) { return false; }
+        gridW = g.width;
+        gridH = g.height;
+        for (UINT order = 0; order < 2; ++order) {
+            auto slot = descriptors->GetCPUDescriptorHandleForHeapStart();
+            slot.ptr += size_t(order * TableSize + 9) * step;
+            for (auto* tex : {coverage.Get(), graze.Get()}) {
+                const auto n = tex->GetDesc().DepthOrArraySize;
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                srv.Format = format;
+                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srv.Texture2DArray.MipLevels = 1;
+                srv.Texture2DArray.ArraySize = n;
+                device->CreateShaderResourceView(tex, &srv, slot);
+                D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+                view.Format = format;
+                view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                view.Texture2DArray.ArraySize = n;
+                auto dst = slot;
+                dst.ptr += 2 * step;
+                device->CreateUnorderedAccessView(tex, nullptr, &view, dst);
+                slot.ptr += step;
+            }
+        }
+        return true;
+    }
+
+    void record_depth(ID3D12GraphicsCommandList* list, Parameters p, UINT current, UINT count) const {
+        constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        transition(list, coverage.Get(), Pixel, uav);
+        transition(list, graze.Get(), Pixel, uav);
+        p.flags = 32u | (count << 24);
+        list->SetComputeRootDescriptorTable(0, table(0, current));
+        list->SetComputeRootDescriptorTable(1, table(0, current, 11));
+        list->SetComputeRoot32BitConstants(2, ConstantCount, &p, 0);
+        list->SetPipelineState(clearSplat.Get());
+        list->Dispatch((gridW + 7)/8, (gridH + 7)/8, 1);
+        D3D12_RESOURCE_BARRIER sync{};
+        sync.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        sync.UAV.pResource = coverage.Get();
+        list->ResourceBarrier(1, &sync);
+        list->SetPipelineState(buildSplat.Get());
+        list->Dispatch((gridW + 7)/8, (gridH + 7)/8, 1);
+        transition(list, coverage.Get(), uav, Pixel);
+        transition(list, graze.Get(), uav, Pixel);
+    }
+
+    // Hybrid is always mono. Rewrite both views even on a missed input.
+    void bind_guides(ID3D12Device* device, UINT current, ID3D12Resource* motion,
+                     ID3D12Resource* depth) const {
         auto slot = descriptors->GetCPUDescriptorHandleForHeapStart();
         slot.ptr += size_t(current * TableSize + 5) * step;
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
@@ -194,6 +278,10 @@ struct Pipeline {
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         view.Texture2DArray.MipLevels = view.Texture2DArray.ArraySize = 1;
         device->CreateShaderResourceView(motion, &view, slot);
+        slot.ptr += step;
+        view.Format = depth ? depth_view_format(depth->GetDesc().Format) : DXGI_FORMAT_R32_FLOAT;
+        view.Texture2DArray.PlaneSlice = 0;
+        device->CreateShaderResourceView(depth, &view, slot);
     }
 
     D3D12_GPU_DESCRIPTOR_HANDLE table(UINT eye, UINT current, UINT offset = 0) const {
@@ -223,6 +311,9 @@ struct Pipeline {
         list->SetGraphicsRootDescriptorTable(0, table(eye, current));
         for (UINT k = first; k < end; ++k) {
             p.flags = plan.flags(k);
+            if ((p.padding & 0x8000u) != 0u) {
+                p.flags |= 32u | (plan.count << 24) | (k << 27);
+            }
             list->SetGraphicsRoot32BitConstants(2, ConstantCount, &p, 0);
             auto view = target(plan.target_index(eye, k));
             auto* image = outputs[k].Get();

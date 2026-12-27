@@ -937,7 +937,9 @@ uint depth_splat_output() { return (SynthesisFlags >> 27u) & 7u; }
 static const float kDepthNearerFactor = 1.5;
 static const float kDepthAgreeLimit = 0.25;
 
-float4 game_depth_region() { return asfloat(GameDepthRegion.Load4(0)); }
+// Native supplies depth and motion from the same render grid. The offset
+// is the sampling phase (-jitter), not the lower bound of the texture.
+float4 game_depth_region() { return GameMotionRect; }
 
 // Foveated synthesis periphery check (bytes 96..115 of GameDepthRegion):
 // [96..111] = normalized eye UV bounds (u0, v0, u1, v1) padded outside the crisp
@@ -945,6 +947,9 @@ float4 game_depth_region() { return asfloat(GameDepthRegion.Load4(0)); }
 // optical flow field and game motion vectors intact while skipping expensive
 // per-pixel depth-splat surface solves in peripheral 8x8 warps.
 bool pixel_outside_fovea(float2 pixel) {
+#ifdef XRFG_HYBRID_NO_FOVEATED_INSET
+    return false;
+#else
     bool outside = false;
     const uint fflags = GameDepthRegion.Load(112);
     if ((fflags & 1u) != 0u) {
@@ -957,6 +962,7 @@ bool pixel_outside_fovea(float2 pixel) {
         outside = ((fflags & 2u) != 0u) ? (dot(norm, norm) > 1.0) : (max(abs(norm.x), abs(norm.y)) > 1.0);
     }
     return outside;
+#endif
 }
 
 bool uv_outside_fovea_padded(float2 uv, float extra_margin) {
@@ -979,8 +985,7 @@ int2 game_depth_texel(float2 pixel) {
     float4 output_rect = game_motion_output_rect();
     float2 uv = (pixel - output_rect.xy + 0.5) / max(output_rect.zw, float2(1.0, 1.0));
     float4 region = game_depth_region();
-    float2 maximum = region.xy + region.zw - 1.0;
-    return int2(clamp(region.xy + uv * region.zw, region.xy, maximum));
+    return int2(clamp(region.xy + uv * region.zw, float2(0, 0), region.zw - 1.0));
 }
 
 // How near the surface B shows at `pixel` is, larger nearer. Only its order
@@ -1015,7 +1020,7 @@ int2 coverage_mask_texel(float2 coordinate) {
     float4 output_rect = game_motion_output_rect();
     float2 uv = (coordinate - output_rect.xy + 0.5) / max(output_rect.zw, float2(1.0, 1.0));
     float2 extent = depth_splat_extent();
-    float2 limit = max(ceil(extent), float2(1.0, 1.0));
+    float2 limit = max(ceil(extent) - 1.0, float2(0.0, 0.0));
     return int2(clamp(floor(uv * extent), float2(0.0, 0.0), limit));
 }
 
@@ -1731,12 +1736,7 @@ bool b_frame_silhouette_graze_mask(float2 coord) {
         }
     }
     if (!handled && !foveated_inset_only()) {
-        float4 output_rect = game_motion_output_rect();
-        float2 uv = (coord - output_rect.xy + 0.5) / max(output_rect.zw, float2(1.0, 1.0));
-        float2 ext = depth_splat_extent();
-        int2 max_tex = max(int2(ceil(ext)) - int2(1, 1), int2(0, 0));
-        int2 texel = clamp(int2(floor(uv * ext)), int2(0, 0), max_tex);
-        grazed = GrazeMask.Load(int4(texel, 0, 0)) != 0u;
+        grazed = GrazeMask.Load(int4(game_depth_texel(coord), 0, 0)) != 0u;
     }
     return grazed;
 }
@@ -3048,3 +3048,84 @@ float4 synthesize_hybrid_nvidia(FullscreenVertex input, bool bidirectional, bool
 float4 SynthesizeHybridNvidiaMidpointPS(FullscreenVertex input) : SV_Target {
     return synthesize_hybrid_nvidia(input, false, false);
 }
+
+#ifdef XRFG_DEPTH_SPLAT
+// Native version of OFXR's fused BuildDepthSplat. A submission owns a
+// single eye, full render-sized guides, and an identity camera mapping.
+// The motion field already includes camera rotation and translation.
+RWTexture2DArray<uint> DepthSplatOut : register(u1);
+RWTexture2DArray<uint> GrazeMaskOut : register(u2);
+
+[numthreads(8, 8, 1)]
+void ClearDepthSplat(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(GameMotionRect.zw))) return;
+    [loop] for (uint s = 0u; s <= depth_splat_outputs(); ++s) {
+        DepthSplatOut[uint3(id.xy, s)] = 0u;
+    }
+}
+
+groupshared float native_near[10][10];
+
+[numthreads(8, 8, 1)]
+void BuildDepthSplat(uint3 id : SV_DispatchThreadID,
+                     uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    const int2 extent = int2(GameMotionRect.zw);
+    const int2 origin = int2(gid.xy) * 8 - 1;
+    const bool inverted = (GameMotionPadding & 0x80000000u) != 0u;
+    // Load the tile with a one-texel halo before returning padded lanes.
+    for (uint i = tid.y * 8u + tid.x; i < 100u; i += 64u) {
+        int2 loc = int2(i % 10u, i / 10u);
+        int2 p = clamp(origin + loc, int2(0, 0), extent - 1);
+        float z = GameDepth.Load(int4(p, 0, 0));
+        native_near[loc.y][loc.x] = inverted ? z : 1.0 - z;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (any(id.xy >= uint2(extent))) return;
+
+    float2 raw = GameMotionVectors.Load(int4(id.xy, 0, 0));
+    float nearness = native_near[tid.y + 1u][tid.x + 1u];
+    if (!all(isfinite(raw)) || !isfinite(nearness)) {
+        GrazeMaskOut[uint3(id.xy, 0u)] = 0u;
+        return;
+    }
+    float2 motion = raw * GameMotionScale + GameMotionJitterDelta;
+    float magnitude = length(motion);
+    if (magnitude > 2048.0) motion *= 2048.0 / magnitude;
+
+    // Only the background side of a moving silhouette is grazed. A
+    // static depth edge or a motion change on one surface is insufficient.
+    bool grazed = false;
+    [unroll] for (int dy = -1; dy <= 1; ++dy) {
+        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+            if ((dx == 0 && dy == 0) || grazed) continue;
+            float z = native_near[int(tid.y) + 1 + dy][int(tid.x) + 1 + dx];
+            if (nearer(z, nearness)) {
+                int2 p = clamp(int2(id.xy) + int2(dx, dy), int2(0, 0), extent - 1);
+                float2 other = GameMotionVectors.Load(int4(p, 0, 0));
+                grazed = all(isfinite(other)) && length((other - raw) * GameMotionScale) > 1.5;
+            }
+        }
+    }
+    GrazeMaskOut[uint3(id.xy, 0u)] = grazed ? 1u : 0u;
+
+    const float priority = coverage_mask_depth_priority(nearness);
+    if (nearness <= 1.0e-7 || uint(priority * 255.0) == 0u) return;
+    const uint word = coverage_mask_word(motion, priority);
+    const uint outputs = depth_splat_outputs();
+    // Recover the unjittered centre, then move B back toward A in units
+    // of splat texels. The final slice is always A, including still texels.
+    float2 center = float2(id.xy) - GameMotionRect.xy;
+    float2 delta = motion * GameMotionRect.zw / float2(Width, Height);
+    uint first = dot(motion, motion) > 0.25 ? 0u : outputs;
+    [loop] for (uint s = first; s <= outputs; ++s) {
+        float t = s == outputs ? 0.0 : float(s + 1u) / float(outputs + 1u);
+        int2 base = int2(floor(center + (1.0 - t) * delta));
+        [unroll] for (uint k = 0u; k < 4u; ++k) {
+            int2 p = base + int2(k & 1u, k >> 1u);
+            if (all(p >= 0) && all(p < extent)) {
+                InterlockedMax(DepthSplatOut[uint3(uint2(p), s)], word);
+            }
+        }
+    }
+}
+#endif

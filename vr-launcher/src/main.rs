@@ -245,7 +245,7 @@ fn sync_framegen_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_framegen_multiplier_idx(fg.multiplier - 2);
     ui.set_ofa_resolution_idx(index(&config::OFA_RESOLUTIONS, fg.ofa_resolution));
     ui.set_alternate_output_idx(cfg.alternate.output_index());
-    ui.set_native_output_idx(cfg.native_rate - 1);
+    ui.set_native_output_idx(cfg.native_output_index());
     ui.set_alternate_resolution_idx(index(&config::OFA_RESOLUTIONS, cfg.alternate.resolution));
     ui.set_dlss_fg_mult(i32::from(cfg.fps_lock == 2));
 }
@@ -262,7 +262,7 @@ fn sync_vr_preferences(ui: &MainWindow, cfg: &mut LauncherConfig) {
     show_handling(ui, cfg.handling);
     cfg.sync_hair_preference(ui.get_hair_sync());
     cfg.sync_rt_preference(ui.get_rt_per_eye());
-    cfg.sync_native_rate(ui.get_native_output_idx() + 1);
+    cfg.sync_native_output(ui.get_native_output_idx());
     ui.set_hair_sync(cfg.hair_sync);
     ui.set_rt_per_eye(cfg.rt_per_eye);
     cfg.sync_vr_preferences(
